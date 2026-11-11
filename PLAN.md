@@ -24,6 +24,8 @@ What v1 covers: setup and profiles, credentials and askpass, SSH transport (`pro
 
 Not in v1: `forward`/`relay` chains, llama.cpp and ollama engines, walltime resubmission, keeping the old job serving while a new GPU type starts, `bench`, `attach`, `pull`.
 
+Added 2026-11-11: README "Install" now spells out client side (code-on, harness, ssh) vs server side (`engine install` from the client; uv from PATH, `target.uv_module`, or download). `engine install` tries the `uv` module first (tests cover it with a fake `module`).
+
 Next, in order:
 1. The user runs `code-on setup`, then `code-on doctor hpc` (one login, 2 password prompts). This is the Phase 1 done check. Ask before any HPC command (rule 9).
 2. With the user's go-ahead: `code-on engine install hpc --gpu-type <type>` (one CPU job), then a first `code-on hpc claude` with a small model (one GPU job, ≤ 30 min, §9).
@@ -61,7 +63,7 @@ Next, in order:
 - Access chain, confirmed by the user: `ssh username@ssh.swc.ucl.ac.uk` (or `-l username`), then `ssh hpc-gw2` from inside, with a password prompt at each step. **ProxyJump works** (user test, 2026-11-11). Earlier notes said it wasn't allowed; that was wrong.
 - Login uses the plain username. No form of the domain was needed at either step.
 - Access tests, 2026-10-30: the bastion runs commands non-interactively and has `nc`, `ncat`, `socat` and `python3`. `ProxyCommand` with `nc` reaches `hpc-gw2`, with two password prompts. `-L` at the bastion works. The nested `ssh -tt` test wasn't reported and isn't needed unless `proxycommand` falls through.
-- `hpc-gw2` has `sbatch`, `squeue` and `nc`. It doesn't have `uv` on the PATH, so code-on must install it (§3.2).
+- `hpc-gw2` has `sbatch`, `squeue` and `nc`. `uv` isn't on the PATH, but there's a module: `module avail uv` lists `uv/0.7.13-GCCcore-14.2.0` and `uv/0.12.11-GCCcore-14.2.0` (default), from `/ceph/apps/easybuild/software-stack/haswell/modules/all` (user, 2026-11-11). The `hpc` profile sets `target.uv_module = "uv"`; download into `env_root` stays the fallback. Not yet known: whether `module` works inside a batch job on a compute node.
 - Partitions: `cpu*` (default), `a100` (gpu-sr670-[20-23]), `gpu` (gpu-350-*, gpu-380-*, gpu-sr670-*, gpu-sr675-31), `gpu_lowp` (gpu-sr675-[31-35], gpu-xd670-30), `cpu_backfill` (spans the GPU nodes).
 - Time limit: 10 days on all partitions. The GPU partitions are mostly mixed or allocated, so expect queue waits.
 - Python envs live under `/ceph/python_envs/USERNAME/`.
@@ -140,11 +142,11 @@ Files:
 
 ```
 ~/.config/code-on/
-  config.toml            # default_profile, gateway port
+  config.toml            # default_profile, gateway port, default_auth, credentials_file
   profiles/hpc.toml
   profiles/workstation.toml
   profiles/<anything>.toml
-  credentials.toml       # optional, mode 0600
+  # credentials.toml lives in ~/.local/share/code-on/ (optional, 0600; moved 2026-11-11 so the config folder holds no secrets)
 ```
 
 ### 2.2 Profiles
@@ -206,7 +208,7 @@ Three modes per profile:
 - **`key`:** ordinary SSH keys. This wasn't requested but costs nothing, because system `ssh` already supports it. It's useful for the workstation and other hosts. SWC didn't allow key setup, so the `hpc` profile doesn't offer it.
 
 ```toml
-# credentials.toml, 0600
+# ~/.local/share/code-on/credentials.toml, 0600 (or config.toml `credentials_file`, or CODE_ON_CREDENTIALS)
 [hpc]
 username = "..."
 domain = "ad.swc.ucl.ac.uk"
@@ -218,6 +220,7 @@ Mechanics:
 - OpenSSH can't read a password from a file, so `credentials` mode uses `SSH_ASKPASS` with `SSH_ASKPASS_REQUIRE=force` (OpenSSH 8.4+, confirmed here at 10.2). A small `code-on _askpass` helper answers password prompts. The password never appears on a command line or in an environment variable.
 - The helper answers only prompts that look like a password prompt for a known host. Anything else, such as a one-time code, is passed to the user.
 - code-on refuses a credential file with permissions looser than 0600.
+- `setup` asks a default login method (`default_auth` in config.toml) that new profiles get (`hpc` never gets `key`). Choosing `credentials` makes setup create the file and ask for a `password_command`, a stored password, or later (2026-11-11).
 - The bastion and `hpc-gw2` each ask for a password. With the `proxyjump` and `proxycommand` chains, both prompts appear on the client, so `prompt` mode shows two prompts and `credentials` mode answers both locally.
 - With the `forward` and `relay` chains, the second prompt appears inside the bastion session, where the local askpass helper can't see it. `credentials` mode then has to watch that session's terminal and type the password into it. This is more fragile, so `proxyjump` (then `proxycommand`) is preferred.
 
@@ -251,7 +254,8 @@ A background gateway has no terminal, and the harness owns the foreground one. I
 - GPU architecture is part of the env name, because one shared `/ceph` env can't assume the same CUDA build for Blackwell and A100 nodes.
 - `UV_CACHE_DIR` and `UV_PYTHON_INSTALL_DIR` also point under `env_root`, so nothing lands in a small home quota.
 - On SLURM targets, env builds run as a short CPU job, not on `hpc-gw2`.
-- If `uv` is missing on the target, code-on installs it into `env_root`.
+- uv source, in order: PATH, then `target.uv_module` (`module load`, sourcing the usual Lmod init files when `module` isn't defined in a batch shell), then a download into `env_root/.bin`.
+- code-on is installed only on the client. The target gets the engine env and the three shipped files in `run_dir`, nothing else (README "Install").
 - code-on itself on the workstation lives in `~/python_envs/code-on` (`UV_PROJECT_ENVIRONMENT`), not in a `.venv` in the repo.
 
 ### 3.3 Models
@@ -391,7 +395,8 @@ docs/compat-matrix.md
 - [ ] Is `scancel` on `hpc-gw2`?
 - [x] HPC model folder: `/ceph/harris/ai/models` is the default. Its contents are still unchecked.
 - [x] `sinfo -o "%P %N %G %m %c"`: GPU types and counts per node (recorded above).
-- [ ] `module avail cuda`, apptainer, `/ceph` quota, outbound internet from compute nodes. `uv` isn't on the `hpc-gw2` PATH.
+- [ ] `module avail cuda`, apptainer, `/ceph` quota, outbound internet from compute nodes (the engine install job needs PyPI and, without the module, astral.sh).
+- [x] uv: `module load uv` on `hpc-gw2` (0.12.11 default). Whether it loads inside a compute-node batch job shows up in the first `engine install`.
 - [ ] SSH into a node while holding a job there (`pam_slurm_adopt`), using one minimal CPU job.
 
 *Workstation, small model, within §9 budgets (or the §10 exception):*

@@ -3,6 +3,8 @@
     [hpc]
     username = "..."
     password_command = "pass show swc"   # or: password = "..."
+
+Location: see paths.credentials_file() (default ~/.local/share/code-on/credentials.toml).
 """
 from __future__ import annotations
 
@@ -10,6 +12,8 @@ import os
 import stat
 import subprocess
 import tomllib
+
+import tomli_w
 
 from . import paths
 
@@ -52,3 +56,22 @@ def password(profile: str, hop: str = "") -> str | None:
             raise CredentialsError(f"password_command for [{profile}] failed")
         return r.stdout.rstrip("\n")
     return s.get("password")
+
+
+def save_section(profile: str, values: dict) -> "os.PathLike":
+    """Set keys in one profile's section, creating the file (0600, private folder) if needed."""
+    p = paths.credentials_file()
+    data = load() if p.exists() else {}
+    sec = data.setdefault(profile, {})
+    for k, v in values.items():
+        if v:
+            sec[k] = v
+        else:
+            sec.pop(k, None)
+    paths.ensure_private(p.parent) if p.parent == paths.data_dir() else p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+        tomli_w.dump(data, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+    return p

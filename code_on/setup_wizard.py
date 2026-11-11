@@ -7,7 +7,7 @@ from pathlib import Path
 
 from rich.prompt import Prompt
 
-from . import config, paths, ui
+from . import config, credentials, paths, ui
 
 
 def _detect_model_dirs() -> list[str]:
@@ -37,6 +37,40 @@ def _update_profile(name: str, values: dict) -> Path:
     return f
 
 
+def _setup_credentials(profile: str, cfg: dict, interactive: bool) -> None:
+    """auth = credentials: choose where the file lives and how the password is found."""
+    cf = paths.credentials_file()
+    if not interactive:
+        if not credentials.section(profile):
+            ui.warn(f"auth = credentials for {profile}: add a [{profile}] section to {cf} (mode 600)")
+        return
+    if not os.environ.get("CODE_ON_CREDENTIALS"):
+        loc = _ask("Credentials file", str(cf), True)
+        if loc != str(cf):
+            cfg["credentials_file"] = loc
+            config.save_config(cfg)
+            cf = paths.credentials_file()
+    have = credentials.section(profile)
+    if have.get("password") or have.get("password_command"):
+        if _ask(f"A password for {profile} is already set up. Change it?", "no", True, ["no", "yes"]) == "no":
+            return
+    ui.console.print("  [muted]command: a command that prints the password (keychain, pass, ...); nothing on disk\n"
+                     "  store: keep the password in the file (mode 600)\n  later: edit the file yourself[/]")
+    how = _ask("How should code-on get the password?", "command", True, ["command", "store", "later"])
+    if how == "command":
+        cmd = _ask("Command", have.get("password_command", ""), True)
+        if cmd:
+            credentials.save_section(profile, {"password_command": cmd, "password": ""})
+            ui.ok(f"Saved to {cf}")
+    elif how == "store":
+        pw = Prompt.ask("  Password (hidden)", password=True, console=ui.console)
+        if pw:
+            credentials.save_section(profile, {"password": pw, "password_command": ""})
+            ui.ok(f"Saved to {cf} (mode 600)")
+    else:
+        ui.info(f"[muted]Add to {cf} (mode 600):[/] [{profile}] password_command = \"...\"")
+
+
 def run(only: str | None = None, interactive: bool = True) -> None:
     cfg = config.load_config()
     existing = set(config.profile_names())
@@ -47,12 +81,16 @@ def run(only: str | None = None, interactive: bool = True) -> None:
     if only is None:
         cfg["default_profile"] = _ask("Default profile", cfg["default_profile"], interactive)
         cfg["gateway_port"] = int(_ask("Gateway port", str(cfg["gateway_port"]), interactive))
+        cfg["default_auth"] = _ask("Default login method for new profiles", cfg["default_auth"], interactive,
+                                   list(config.AUTH_METHODS))
         config.save_config(cfg)
 
     def current(name: str) -> dict:
         if name in existing:
             return config.deep_merge(config.BASE_PROFILE, config.read_toml(paths.profiles_dir() / f"{name}.toml"))
-        return config.deep_merge(config.BASE_PROFILE, tomllib.loads(config.SHIPPED[name]))
+        d = config.deep_merge(config.BASE_PROFILE, tomllib.loads(config.SHIPPED[name]))
+        d["access"]["auth"] = config.auth_for(d["type"], cfg["default_auth"])
+        return d
 
     if only in (None, "hpc"):
         p = current("hpc")
@@ -62,15 +100,17 @@ def run(only: str | None = None, interactive: bool = True) -> None:
         mdir = _ask("Model folder", p["paths"]["model_dir"], interactive)
         _update_profile("hpc", {"access.username": user, "access.auth": auth, "paths.model_dir": mdir})
         ui.add_redaction(user)
+        if auth == "credentials":
+            _setup_credentials("hpc", cfg, interactive)
 
     if only in (None, "workstation"):
         p = current("workstation")
         ui.console.print("\n[accent]workstation[/] [muted]a GPU machine over SSH, or this one[/]")
         host = _ask("Host (empty = this machine)", p["access"]["host"], interactive)
-        values: dict = {"access.host": host}
+        values: dict = {"access.host": host, "access.auth": p["access"]["auth"]}
         if host:
             values["access.username"] = _ask("Username", p["access"]["username"], interactive)
-            values["access.auth"] = _ask("Login", p["access"]["auth"], interactive, ["prompt", "credentials", "key"])
+            values["access.auth"] = _ask("Login", p["access"]["auth"], interactive, list(config.AUTH_METHODS))
         dirs = [d for d in [p["paths"]["model_dir"], *p["paths"]["extra_model_dirs"]] if d]
         if not dirs and not host:
             dirs = _detect_model_dirs()
@@ -79,6 +119,8 @@ def run(only: str | None = None, interactive: bool = True) -> None:
         values["paths.model_dir"] = dirs[0] if dirs else ""
         values["paths.extra_model_dirs"] = dirs[1:]
         _update_profile("workstation", values)
+        if host and values["access.auth"] == "credentials":
+            _setup_credentials("workstation", cfg, interactive)
 
     if only and only not in ("hpc", "workstation"):
         f = paths.profiles_dir() / f"{only}.toml"

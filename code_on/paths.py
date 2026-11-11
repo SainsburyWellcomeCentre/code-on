@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import tomllib
 from pathlib import Path
 
 
@@ -32,8 +33,26 @@ def profiles_dir() -> Path:
     return config_dir() / "profiles"
 
 
+def data_dir() -> Path:
+    if (h := _home_override()):
+        return h / "data"
+    base = os.environ.get("XDG_DATA_HOME") or "~/.local/share"
+    return Path(base).expanduser() / "code-on"
+
+
 def credentials_file() -> Path:
-    return config_dir() / "credentials.toml"
+    """CODE_ON_CREDENTIALS > `credentials_file` in config.toml > <data dir>/credentials.toml.
+
+    Kept out of the config folder, so that folder can be copied, synced or shared without secrets.
+    """
+    if (v := os.environ.get("CODE_ON_CREDENTIALS")):
+        return Path(v).expanduser()
+    try:
+        with open(config_dir() / "config.toml", "rb") as f:
+            v = tomllib.load(f).get("credentials_file")
+    except (OSError, tomllib.TOMLDecodeError):
+        v = None
+    return Path(v).expanduser() if v else data_dir() / "credentials.toml"
 
 
 def harness_dir(name: str) -> Path:
@@ -53,4 +72,10 @@ def ssh_control_dir() -> Path:
 
 def ensure(p: Path, mode: int = 0o700) -> Path:
     p.mkdir(parents=True, exist_ok=True, mode=mode)
+    return p
+
+
+def ensure_private(p: Path) -> Path:
+    """Create a folder only you can read (also tightens one that already exists)."""
+    ensure(p).chmod(0o700)
     return p

@@ -17,7 +17,9 @@ import tomli_w
 
 from . import paths
 
-DEFAULT_CONFIG = {"default_profile": "hpc", "gateway_port": 4000}
+AUTH_METHODS = ("prompt", "credentials", "key")
+# credentials_file: empty means the default, ~/.local/share/code-on/credentials.toml
+DEFAULT_CONFIG = {"default_profile": "hpc", "gateway_port": 4000, "default_auth": "prompt", "credentials_file": ""}
 
 # Built-in defaults for every profile; a profile file only needs what differs.
 BASE_PROFILE: dict[str, Any] = {
@@ -27,7 +29,7 @@ BASE_PROFILE: dict[str, Any] = {
         "auth": "prompt", "identity_file": "", "ssh_config": "", "ssh_options": [],
     },
     "paths": {"env_root": "~/python_envs", "model_dir": "", "extra_model_dirs": [], "run_dir": "~/.code-on"},
-    "target": {"python": "python3", "path_prefix": "", "bind": ""},
+    "target": {"python": "python3", "path_prefix": "", "bind": "", "uv_module": ""},
     "engine": {"name": "vllm", "vllm": "auto", "command": [], "extra_args": [], "prefix": [], "health_path": "/health"},
     "session": {"idle_timeout_min": 30, "max_context": 65536, "min_context": 16384, "max_output_tokens": 8192,
                 "switch_on_model_request": True},
@@ -53,6 +55,9 @@ env_root = "/ceph/python_envs/{username}"
 model_dir = "/ceph/harris/ai/models"
 extra_model_dirs = []
 run_dir = "~/.code-on"       # on the cluster; must be visible from the compute nodes
+
+[target]
+uv_module = "uv"             # `module load` this for uv; code-on downloads uv into env_root if it can't
 
 [session]
 idle_timeout_min = 30        # the job cancels itself after this long without requests
@@ -171,7 +176,7 @@ def read_toml(p: Path) -> dict:
 
 
 def write_toml(p: Path, data: dict, mode: int = 0o600) -> None:
-    paths.ensure(p.parent)
+    paths.ensure_private(p.parent)
     tmp = p.with_suffix(p.suffix + ".tmp")
     with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "wb") as f:
         tomli_w.dump(data, f)
@@ -184,7 +189,16 @@ def load_config() -> dict:
         cfg["default_profile"] = os.environ["CODE_ON_PROFILE"]
     if os.environ.get("CODE_ON_PORT"):
         cfg["gateway_port"] = int(os.environ["CODE_ON_PORT"])
+    if cfg["default_auth"] not in AUTH_METHODS:
+        raise ConfigError(f"config.toml: default_auth must be one of {', '.join(AUTH_METHODS)} (got {cfg['default_auth']!r})")
     return cfg
+
+
+def auth_for(kind: str, wanted: str) -> str:
+    """The login method a new profile gets: the user's default, unless the target can't use it."""
+    if kind == "slurm" and wanted == "key":
+        return "prompt"  # the shipped hpc profile is SWC, where key login isn't available
+    return wanted
 
 
 def save_config(cfg: dict) -> None:
@@ -290,7 +304,8 @@ def write_shipped_profile(name: str, overrides: dict | None = None) -> Path:
     for dotted, value in (overrides or {}).items():
         text = set_toml_value(text, dotted, value)
     f = paths.profiles_dir() / f"{name}.toml"
-    paths.ensure(f.parent)
+    paths.ensure_private(paths.config_dir())
+    paths.ensure_private(f.parent)
     f.write_text(text)
     f.chmod(0o600)
     return f

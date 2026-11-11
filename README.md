@@ -12,24 +12,55 @@ The harness runs where your code is. Only inference runs on the GPU host, so edi
 
 ## Install
 
-No sudo needed. code-on needs Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+code-on is installed in **one place only: the machine you type on** (workstation or laptop). The GPU host gets an engine (vLLM) and nothing else. No sudo is needed on either side.
 
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh   # if you don't have uv
-uv tool install /path/to/code-on                   # from a clone of this repo
+```
+ client (you install)                         server / GPU host (code-on installs)
+ code-on, claude and/or opencode, ssh   ──▶   python3 (already there), uv, vLLM env,
+                                              3 small files copied to run_dir automatically
 ```
 
-You also need `claude` and/or `opencode` on your PATH, and OpenSSH for remote targets.
+### Client side: the machine you type on
+
+You need Python 3.12+, [uv](https://docs.astral.sh/uv/), OpenSSH, and `claude` and/or `opencode` on your PATH.
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh    # only if you don't have uv
+uv tool install /path/to/code-on                    # from a clone of this repo
+code-on setup                                       # asks for each default; Enter keeps it
+```
+
+`setup` writes plain TOML to `~/.config/code-on/`. Re-run it, or edit the files, whenever you like. It never touches your own `claude` or `opencode` config.
+
+### Server side: the GPU host
+
+You don't install code-on or a harness there. code-on needs `python3` on the host, then builds the engine with one command run **from the client**:
+
+```bash
+code-on engine install hpc --gpu-type a100     # SLURM: one short CPU job (4 CPUs, 16 GB, 1 h max)
+code-on engine install workstation             # SSH host or this machine: runs directly
+```
+
+This makes a uv env at `<env_root>/code-on-vllm-sm<compute capability>`, for example `/ceph/python_envs/<username>/code-on-vllm-sm80`. Env names include the GPU architecture, so run it once per architecture you use (A100 = sm80, RTX 4000 Ada and L40S = sm89, H100 and H200 = sm90). code-on finds the right env by itself when it starts a model.
+
+Where uv comes from, in order:
+1. `uv` already on the host's PATH.
+2. The module named by `target.uv_module` in the profile. The `hpc` profile sets `uv_module = "uv"` (SWC has `module load uv`).
+3. A download into `<env_root>/.bin`.
+
+uv's cache and its Python downloads also go under `env_root`, so a small home quota isn't touched.
+
+The first time a session starts, code-on copies three standard-library Python files (`watchdog.py`, `scan.py`, `fit.py`) to the profile's `run_dir`. On a cluster, `run_dir` must be visible from the compute nodes. code-on copies them again only when they change.
+
+**Models** are used where they are and never copied. Put HF-format models (plain folders or the HF cache layout) in the profile's `model_dir`. For `hpc` that's `/ceph/harris/ai/models`, and `extra_model_dirs` adds more folders. The `hpc` profile skips GPUs below compute capability 8.0 (`slurm.min_compute_cap`), because vLLM support for older cards is weak.
 
 ## First run
 
 ```bash
-code-on setup      # asks for each default; Enter keeps it
-code-on doctor     # checks tools, login, GPU, models
-code-on claude
+code-on doctor        # local checks; `code-on doctor hpc` also logs in and checks the cluster
+code-on engine install hpc --gpu-type a100    # once per GPU architecture
+code-on hpc claude    # or: code-on workstation claude
 ```
-
-`setup` writes plain TOML to `~/.config/code-on/`. Re-run it, or edit the files, whenever you like.
 
 ## Commands
 
@@ -79,6 +110,9 @@ auth = "prompt"                # prompt | credentials | key
 model_dir = "/shared/models"   # HF folders and HF cache layouts are both found
 env_root = "/shared/envs/{username}"
 
+[target]
+uv_module = "uv"               # `module load` name for uv; empty = PATH or download
+
 [session]
 idle_timeout_min = 30
 max_context = 65536
@@ -87,7 +121,34 @@ max_context = 65536
 max_gpu_mem_fraction = 0.92
 ```
 
-**Logins.** With `auth = "prompt"`, ssh asks for passwords in your terminal, once per session, and the connection is shared after that. With `auth = "credentials"`, code-on answers the password prompts from `~/.config/code-on/credentials.toml` (mode 600; use `password_command` to read from a keychain). It never retries a rejected password.
+**Logins.** Each profile has `auth = "prompt" | "credentials" | "key"`. `code-on setup` asks for a default login method, which new profiles get (the `hpc` profile never gets `key`, since SWC has no key login). A profile on this machine (empty `host`) needs no login at all.
+
+- `prompt`: ssh asks for passwords in your terminal, once per session. The connection is shared after that.
+- `key`: your normal SSH keys.
+- `credentials`: code-on answers the password prompts from a credentials file. When you pick this, `setup` creates the file for you and asks how to get the password: a `password_command` that prints it from a keychain or `pass` (recommended, nothing on disk), the password itself, or "later". code-on never retries a rejected password.
+
+```toml
+# ~/.local/share/code-on/credentials.toml   (mode 600; code-on refuses looser modes)
+[hpc]
+password_command = "pass show swc"   # or: password = "..."
+```
+
+The credentials file lives outside `~/.config/code-on/` on purpose, so you can copy or sync your config without secrets. Move it with `credentials_file = "/path"` in `config.toml` (setup asks), or `CODE_ON_CREDENTIALS=/path` for one shell.
+
+## What code-on stores, and where
+
+On your machine (folders 700, files with secrets 600):
+
+| What | Where |
+|---|---|
+| Settings and profiles, including your username | `~/.config/code-on/` |
+| Credentials, only with `auth = "credentials"` | `~/.local/share/code-on/credentials.toml`, or where you put it |
+| Gateway tokens, session state, gateway log (no prompts, username shown as `$U`) | `~/.local/state/code-on/` |
+| Conversation history of code-on sessions | `~/.local/state/code-on/harness/` (separate from `~/.claude` and opencode's own folders) |
+
+On a remote target: the three helper files, the session file and the per-session API key in `run_dir` (mode 600), plus the engine env under `env_root`. Credentials are never copied to a target.
+
+**Network.** The gateway listens only on 127.0.0.1 and needs a random token. On SSH targets the engine listens only on the host's 127.0.0.1. On SLURM, the engine listens on the compute node's network so the login node can reach it, protected by a random per-session API key that never appears on a command line. That last hop inside the cluster is plain HTTP.
 
 ## How it works
 

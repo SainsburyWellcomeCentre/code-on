@@ -52,6 +52,7 @@ def test_precedence_flag_env_credentials_profile(home, monkeypatch):
     config.write_shipped_profile("hpc", {"access.username": "from-profile"})
     assert config.load_profile("hpc").username == "from-profile"
     cf = paths.credentials_file()
+    cf.parent.mkdir(parents=True)
     cf.write_text('[hpc]\nusername = "from-creds"\n')
     cf.chmod(0o600)
     assert config.load_profile("hpc").username == "from-creds"
@@ -314,3 +315,102 @@ def test_redaction():
     ui.add_redaction("alice")
     assert ui.redact("ssh alice@hpc-gw2 as alice") == "ssh $U@hpc-gw2 as $U"
     assert ui.redact("malice and alice2") == "malice and alice2"
+
+
+# ---------- engine install script ----------
+def _fake_uv(bindir: Path):
+    bindir.mkdir(parents=True)
+    uv = bindir / "uv"
+    uv.write_text('#!/bin/bash\n'
+                  'if [ "$1" = venv ]; then mkdir -p "${@: -1}/bin"; fi\n'
+                  'if [ "$1" = pip ]; then mkdir -p "$(dirname "$4")" && touch "$(dirname "$4")/vllm"; fi\n')
+    uv.chmod(0o755)
+
+
+def _run_install(tmp_path, uv_module, with_module_fn):
+    from code_on import envbuild
+    _fake_uv(tmp_path / "modbin")
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
+    if with_module_fn:  # what Lmod provides: a shell function that edits PATH
+        env["BASH_FUNC_module%%"] = f'() {{ [ "$1" = load ] && [ "$2" = uv ] && export PATH={tmp_path}/modbin:$PATH; }}'
+    s = envbuild.script(str(tmp_path / "envs"), "8.0", uv_module=uv_module)
+    s = s.replace("curl -LsSf", "false && curl")  # never download in tests
+    return subprocess.run(["bash", "-c", s], env=env, capture_output=True, text=True, timeout=30)
+
+
+def test_engine_install_uses_uv_module(tmp_path):
+    r = _run_install(tmp_path, "uv", with_module_fn=True)
+    assert r.returncode == 0, r.stderr
+    assert "using uv from module uv" in r.stdout
+    assert "vllm ready:" in r.stdout and (tmp_path / "envs/code-on-vllm-sm80/bin/vllm").exists()
+
+
+def test_engine_install_without_module_falls_back_to_download(tmp_path):
+    r = _run_install(tmp_path, "uv", with_module_fn=False)
+    assert "installing uv into" in r.stdout and "using uv from module" not in r.stdout
+    assert r.returncode != 0  # the download is disabled in the test
+
+
+def test_hpc_profile_loads_uv_module():
+    from code_on import config
+    config.write_shipped_profile("hpc")
+    config.write_shipped_profile("workstation")
+    assert config.load_profile("hpc")["target"]["uv_module"] == "uv"
+    assert config.load_profile("workstation")["target"]["uv_module"] == ""
+
+
+# ---------- credentials location, default login, private folders ----------
+def test_credentials_file_location(home, monkeypatch):
+    from code_on import config, paths
+    assert paths.credentials_file() == home / "data" / "credentials.toml"  # not in the config folder
+    cfg = config.load_config()
+    cfg["credentials_file"] = str(home / "elsewhere" / "creds.toml")
+    config.save_config(cfg)
+    assert paths.credentials_file() == home / "elsewhere" / "creds.toml"
+    monkeypatch.setenv("CODE_ON_CREDENTIALS", str(home / "env.toml"))
+    assert paths.credentials_file() == home / "env.toml"
+
+
+def test_save_section_is_private_and_merges(home):
+    import stat
+    from code_on import credentials, paths
+    credentials.save_section("hpc", {"password_command": "echo a"})
+    credentials.save_section("workstation", {"password": "b"})
+    credentials.save_section("hpc", {"password": "c", "password_command": ""})
+    cf = paths.credentials_file()
+    assert stat.S_IMODE(cf.stat().st_mode) == 0o600
+    assert stat.S_IMODE(cf.parent.stat().st_mode) == 0o700
+    assert credentials.load() == {"hpc": {"password": "c"}, "workstation": {"password": "b"}}
+
+
+def test_default_auth_for_new_profiles(home):
+    from code_on import config, setup_wizard
+    cfg = config.load_config()
+    cfg["default_auth"] = "key"
+    config.save_config(cfg)
+    setup_wizard.run(interactive=False)
+    assert config.load_profile("workstation")["access"]["auth"] == "key"
+    assert config.load_profile("hpc")["access"]["auth"] == "prompt"  # SWC has no key login
+    cfg["default_auth"] = "nonsense"
+    config.save_config(cfg)
+    with pytest.raises(config.ConfigError, match="default_auth"):
+        config.load_config()
+
+
+def test_profile_add_uses_default_auth(home):
+    from typer.testing import CliRunner
+    from code_on import cli, config
+    cfg = config.load_config()
+    cfg["default_auth"] = "credentials"
+    config.save_config(cfg)
+    r = CliRunner().invoke(cli.app, ["profile", "add", "lab", "--like", "workstation"])
+    assert r.exit_code == 0, r.output
+    assert config.load_profile("lab")["access"]["auth"] == "credentials"
+
+
+def test_config_folders_are_private(home):
+    import stat
+    from code_on import config, paths
+    config.write_shipped_profile("hpc")
+    for d in (paths.config_dir(), paths.profiles_dir()):
+        assert stat.S_IMODE(d.stat().st_mode) == 0o700

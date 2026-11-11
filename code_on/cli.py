@@ -533,8 +533,12 @@ def profile_add(name: str, like: str = typer.Option("workstation", "--like", hel
         fail(f"{name!r} already exists: {f}")
     if like not in config.SHIPPED:
         fail("--like must be hpc or workstation")
-    paths.ensure(f.parent)
-    f.write_text(config.SHIPPED[like].replace(f"profile: {'SWC HPC' if like == 'hpc' else 'your workstation'}", f"profile: {name}"))
+    text = config.SHIPPED[like].replace(f"profile: {'SWC HPC' if like == 'hpc' else 'your workstation'}", f"profile: {name}")
+    kind = "slurm" if like == "hpc" else "ssh"
+    text = config.set_toml_value(text, "access.auth", config.auth_for(kind, config.load_config()["default_auth"]))
+    paths.ensure_private(paths.config_dir())
+    paths.ensure_private(f.parent)
+    f.write_text(text)
     f.chmod(0o600)
     ui.ok(f"Created {f}")
     ui.info("[muted]Edit it, then check it with:[/] code-on doctor " + name)
@@ -588,7 +592,7 @@ def engine_install(profile: Optional[str] = typer.Argument(None),
         if not gpu_type or gpu_type not in types:
             fail(f"pass --gpu-type, one of: {', '.join(types)}")
         cap = types[gpu_type].get("compute_cap", "")
-    script = envbuild.script(env_root, cap, package)
+    script = envbuild.script(env_root, cap, package, uv_module=p["target"]["uv_module"])
     if p["type"] != "slurm":
         ui.step(f"Installing {package} into {env_root} on {p.name}")
         r = tr.run("bash -s", input=script, timeout=3600)
