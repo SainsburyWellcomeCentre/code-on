@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+D=$(cd "$(dirname "$0")" && pwd)/state
+pid=$(cat "$D/$1.pid" 2>/dev/null) || exit 0
+kill -TERM -- -"$pid" 2>/dev/null; echo "$1" >> "$D/cancelled"

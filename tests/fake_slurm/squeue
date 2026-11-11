@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Fake squeue: -h -j ID -o FMT. Prints RUNNING while the job's process lives.
+D=$(cd "$(dirname "$0")" && pwd)/state
+while [ $# -gt 0 ]; do case $1 in -j) id=$2; shift;; -o) fmt=$2; shift;; esac; shift; done
+pid=$(cat "$D/$id.pid" 2>/dev/null) || exit 0
+kill -0 "$pid" 2>/dev/null || exit 0
+if [ -f "$D/pending" ]; then st=PENDING; node=""; reason=Priority; else st=RUNNING; node=$(hostname); reason=None; fi
+case $fmt in "%T") echo $st;; *) echo "$st|$node|$reason";; esac

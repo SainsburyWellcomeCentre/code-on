@@ -1,0 +1,44 @@
+# Optional per-family settings. First match on the model name (case-insensitive regex) wins.
+# Models not listed still run; code-on reads their config.json and uses the fallback.
+
+[[family]]
+match = "qwen3.*coder"
+tool_parser = "qwen3_coder"
+reasoning_parser = ""
+strip_reasoning_history = false
+
+[[family]]
+match = "qwen3"
+tool_parser = "hermes"
+reasoning_parser = "qwen3"
+strip_reasoning_history = true      # vLLM 0.28 streaming reasoning bug, see docs/compat-matrix.md
+
+[[family]]
+match = "qwen2\\.5"
+tool_parser = "hermes"
+reasoning_parser = ""
+
+[[family]]
+match = "gpt-oss"
+tool_parser = "openai"
+reasoning_parser = "openai_gptoss"
+
+[[family]]
+match = "llama-?3"
+tool_parser = "llama3_json"
+reasoning_parser = ""
+
+[[family]]
+match = "mistral|devstral"
+tool_parser = "mistral"
+reasoning_parser = ""
+
+[[family]]
+match = "gemma"
+tool_parser = "pythonic"
+reasoning_parser = ""
+
+[fallback]
+tool_parser = "hermes"
+reasoning_parser = ""
+strip_reasoning_history = false

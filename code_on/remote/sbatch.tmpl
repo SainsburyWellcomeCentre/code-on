@@ -1,0 +1,12 @@
+#!/bin/bash
+#SBATCH --job-name=code-on-{session}
+#SBATCH --partition={partition}
+#SBATCH --gres=gpu:{gres}:{gpus}
+#SBATCH --cpus-per-task={cpus}
+#SBATCH --mem={mem_gb}G
+#SBATCH --time={walltime}
+#SBATCH --output={sessions}/{session}.job.out
+{extra}
+# Written by code-on. The watchdog runs the engine and cancels the job when idle.
+cd {run_dir}
+exec {python} {run_dir}/watchdog.py {spec}

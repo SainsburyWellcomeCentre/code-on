@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Fake sbatch for tests: runs the batch script in the background on this machine.
+D=$(cd "$(dirname "$0")" && pwd)/state; mkdir -p "$D"
+script=${@: -1}
+id=$(( $(cat "$D/next" 2>/dev/null || echo 1000) + 1 )); echo $id > "$D/next"
+out=$(grep -m1 -- '--output=' "$script" | sed 's/.*--output=//')
+echo "$*" > "$D/$id.args"; cp "$script" "$D/$id.script"
+SLURM_JOB_ID=$id CODE_ON_NODE_HOST=127.0.0.1 setsid bash "$script" > "${out:-/dev/null}" 2>&1 < /dev/null &
+echo $! > "$D/$id.pid"
+echo "$id"

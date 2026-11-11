@@ -1,6 +1,6 @@
 # code-on — Implementation Plan
 
-> Status: planning only, no code written yet. Revision 4, 2026-10-30.
+> Status: v1 built and tested locally (2026-11-11). Revision 5.
 > Goal: use familiar coding-agent harnesses (Claude Code, opencode, ollama CLI) from any machine, with the LLM running on a GPU host you choose through a profile. The defaults are the SWC UCL HPC and your workstation. It should feel like using Claude Code / opencode normally.
 
 ## Standing rules
@@ -18,14 +18,17 @@
 
 ## Start here next session
 
-No product code has been built yet. Last updated 2026-11-11. The next step needs no further decision, except where marked.
+Last updated 2026-11-11. **code-on v1 is built** (`code_on/`, README) and tested locally: 44 tests without a GPU (fake engine, fake SLURM, user-level `sshd`, real `claude`/`opencode` with a no-footprint check) plus an opt-in GPU test (`pytest -m gpu`, Qwen3-1.7B within §9 budgets). Results are in `docs/compat-matrix.md`. Nothing has touched the HPC.
 
-1. `proxyjump` is the chosen route, with `proxycommand` as the fallback. The only open policy point is long-lived model tunnels (§10), and it doesn't block work.
-2. Done 2026-11-11: the `Qwen/Qwen3-4B` harness comparison on the workstation. Claude Code passed 3/3. opencode passed 3/3 with the gateway's reasoning-history fix (§3.6 item 5; 2/3 without it). **Codex is dropped** (user decision, 2026-11-11; see §3.7). Details are in `docs/compat-matrix.md`, and the scripts are in `tests/phase0/` (see its README).
-3. Test in-session switching in Claude Code and opencode (§3.3). This is interactive (TUI `/model` and similar), so the user drives it. vLLM can serve one model under two `--served-model-name` aliases, which keeps it to one engine within budget. opencode needs the `strip` shim in front (`tests/phase0/oc_shim.py`).
-4. Have the user run the remaining HPC discovery checks in §8, with as few logins as possible.
-5. Record everything in `docs/compat-matrix.md`.
-6. Start Phase 1 (setup, profiles, connection).
+What v1 covers: setup and profiles, credentials and askpass, SSH transport (`proxyjump`, `proxycommand`, `direct`) with one ControlMaster per profile, model scan (HF folders and HF cache) and picker, fit-checker, watchdog (sizes context on the GPU, idle stop, in-place switch), local/ssh/slurm targets, gateway (hold, switch on request, compat fixes, context-overflow message), Claude Code and opencode adapters, `doctor`, `engine install`.
+
+Not in v1: `forward`/`relay` chains, llama.cpp and ollama engines, walltime resubmission, keeping the old job serving while a new GPU type starts, `bench`, `attach`, `pull`.
+
+Next, in order:
+1. The user runs `code-on setup`, then `code-on doctor hpc` (one login, 2 password prompts). This is the Phase 1 done check. Ask before any HPC command (rule 9).
+2. With the user's go-ahead: `code-on engine install hpc --gpu-type <type>` (one CPU job), then a first `code-on hpc claude` with a small model (one GPU job, ≤ 30 min, §9).
+3. The user tries the TUI switching flows by hand (`/model`, `/switch`, opencode's model list).
+4. Remaining §8 discovery items, then Phase 5 items above.
 
 ### Known environment facts (workstation, checked 2026-10-30)
 - Hostname `sthitapati-ws`, Ubuntu 26.04.1, IP 172.24.162.18, 48 CPUs, 122 GB RAM.

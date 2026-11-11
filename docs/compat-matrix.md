@@ -122,9 +122,25 @@ Codex was dropped from code-on on 2026-11-11 after 0/7 runs. Codex 0.166 offers 
 - **The gateway is mostly a passthrough, with a few fixes.** vLLM serves all three dialects natively, so neither LiteLLM nor a full translation layer is needed for vLLM. The compat layer from PLAN §3.6 is still needed for `max_tokens` clamping and, from the 2026-11-11 tests, for stripping reasoning from the history on `/v1/chat/completions` (vLLM streaming parser bug). llama.cpp and ollama still need checking in Phase 5.
 - **Small models can't be the end-to-end test.** 1.5–1.7B models prove the connection, not the agent loop. `Qwen3-4B` is enough for Claude Code (3/3) and for opencode with the `strip` fix (3/3).
 
+## code-on v1, local verification (2026-11-11)
+
+All through code-on itself (gateway, watchdog, harness adapters), on the workstation.
+
+| Check | Result |
+|---|---|
+| vLLM 0.28 via code-on, `Qwen3-1.7B` at 0.14 GPU memory (~9.3 GB), 4 cores, `nice`d | Ready in 30 s, 32k context. API key reaches vLLM through `VLLM_API_KEY` (401 without it, not on the command line) |
+| Anthropic `/v1/messages` with a tool, through the gateway | `tool_use` returned, `max_tokens: 32000` clamped |
+| `claude -p` and `opencode run` through code-on | Both answer |
+| Switch `Qwen3-1.7B` → `Qwen2.5-1.5B-Instruct` mid-session | Request held ~25 s during the swap, then answered by the new model |
+| `code-on down` | Engine stopped, GPU back to the desktop's ~1 GB |
+| In-session switching in Claude Code (`--model`, the same path as `/model`, and the `/switch` command) | Both switch the backend; checked against the fake engine with `claude -p` |
+| In-session switching in opencode (asking for another listed model) | Switches the backend (gateway test) |
+| No-footprint check with a fresh `HOME` | Only code-on's folders change, plus npm's shared download cache (`~/.npm/_cacache`, written when opencode fetches its provider package). The real opencode folders are unchanged |
+
+SSH paths were tested against a user-level `sshd` on 127.0.0.1 (key auth): `direct`, `proxyjump` and `proxycommand` chains, tunnels through the ControlMaster, a dropped connection in `prompt` mode (requests get a clear "run `code-on auth`" error, then recover), and the SLURM target with a fake `sbatch`/`squeue`/`scancel` (queued → running → switch within the job → `scancel`).
+
 ## Not tested yet
 
-- In-session model switching in each harness (PLAN §3.3). Headless runs confirm that all three accept custom model names, but `/model` and multi-model selection during a session haven't been exercised.
-- A multi-file task in the harness comparison (only the one-failing-test task has been run).
-- Context overflow and compaction behaviour.
-- The HPC, including `ControlMaster`, job submission and node access.
+- Anything on the real HPC: `ControlMaster` through ProxyJump at SWC, `credentials` mode against real password prompts, job submission, node access, `engine install` there.
+- The interactive TUI flows (`/model` typed in Claude Code's TUI, the opencode model list) by hand. The same requests were checked headless.
+- A multi-file task in the harness comparison, and context overflow and compaction behaviour with a real model.
