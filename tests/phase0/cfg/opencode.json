@@ -1,0 +1,30 @@
+{
+ "$schema": "https://opencode.ai/config.json",
+ "provider": {
+  "local": {
+   "npm": "@ai-sdk/openai-compatible",
+   "name": "vLLM local",
+   "options": {
+    "baseURL": "http://127.0.0.1:8011/v1",
+    "apiKey": "{env:VLLM_KEY}"
+   },
+   "models": {
+    "qwen3-4b": {
+     "name": "qwen3-4b",
+     "limit": {
+      "context": 32768,
+      "output": 4096
+     }
+    }
+   }
+  }
+ },
+ "permission": {
+  "edit": "allow",
+  "bash": {
+   "*": "deny",
+   "python3 *": "allow"
+  },
+  "webfetch": "deny"
+ }
+}
