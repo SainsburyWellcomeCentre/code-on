@@ -35,7 +35,8 @@ BASE_PROFILE: dict[str, Any] = {
     "session": {"idle_timeout_min": 30, "max_context": 65536, "min_context": 16384, "max_output_tokens": 8192,
                 "switch_on_model_request": True, "agents": 1, "stop_on_exit": True},
     "slurm": {"partition": "auto", "walltime": "3-00:00:00", "cpus": 8, "mem_gb": 64, "lowp": False,
-              "extra_sbatch": [], "gpu_types": [], "min_compute_cap": 8.0},
+              "extra_sbatch": [], "gpu_types": [], "min_compute_cap": 8.0,
+              "cpu_partitions": ["cpu", "cpu_backfill"]},
     "limits": {"max_gpus": 1, "max_cpus": 8, "max_mem_gb": 64, "max_gpu_mem_fraction": 0.92,
                "max_walltime": "3-00:00:00"},
 }
@@ -77,6 +78,7 @@ cpus = 8
 mem_gb = 64
 lowp = false                 # allow the preemptible gpu_lowp partition
 min_compute_cap = 8.0        # skip older GPUs (no bf16, weak vLLM support)
+cpu_partitions = ["cpu", "cpu_backfill"]   # for install and pull jobs; SLURM uses whichever can start first
 
 [limits]
 max_gpus = 1
@@ -334,6 +336,9 @@ def validate(p: Profile) -> list[str]:
         elif wall > cap:
             errs.append(f"slurm.walltime ({s['walltime']}) is over limits.max_walltime ({lim['max_walltime']}); "
                         "raise limits.max_walltime in the profile if you really need longer jobs")
+    cp = s["cpu_partitions"]
+    if not isinstance(cp, list) or not cp or not all(isinstance(x, str) and x.strip() and "," not in x for x in cp):
+        errs.append('slurm.cpu_partitions must be a list of partition names, e.g. ["cpu", "cpu_backfill"]')
     if not isinstance(d["session"]["agents"], int) or d["session"]["agents"] < 1:
         errs.append("session.agents must be a whole number, 1 or more")
     if not 0 < lim["max_gpu_mem_fraction"] <= 1:

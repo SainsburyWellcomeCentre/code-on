@@ -50,7 +50,31 @@ def _clean_env() -> dict:
     return env
 
 
-def claude(port: int, token: str, model: Model | None, context: int, max_output: int, profile: str) -> tuple[list, dict]:
+def human_tokens(n: int) -> str:
+    return f"{n // 1024}k" if n >= 1024 else str(n)
+
+
+def claude_picker(catalog: list[Model], fits: dict[str, dict], current: Model | None) -> dict:
+    """Rows for Claude Code's /model picker: the models on this profile that fit, by name. Picking one sends
+    its id, and the gateway switches to it. The built-in Claude lineup is hidden: it isn't served here."""
+    rows = []
+    for m in catalog:
+        f = fits.get(m.name) or {}
+        if not f.get("fits") and not (current and m.name == current.name):
+            continue
+        bits = [m.id]
+        if f.get("context"):
+            bits.append(f"up to {human_tokens(f['context'])} context")
+        if f.get("gpu_type"):
+            bits.append(f"on {f['gpu_type']}")
+        if current and m.name == current.name:
+            bits.append("running now")
+        rows.append({"model": m.id, "label": m.name, "description": " · ".join(bits)})
+    return {"modelPicker": {"replaceBuiltInOptions": True, "options": rows}}
+
+
+def claude(port: int, token: str, model: Model | None, context: int, max_output: int, profile: str,
+           catalog: list[Model] | None = None, fits: dict | None = None) -> tuple[list, dict]:
     home = paths.ensure(paths.harness_dir("claude"))
     seed = home / ".claude.json"
     if not seed.exists():
@@ -62,7 +86,10 @@ def claude(port: int, token: str, model: Model | None, context: int, max_output:
         "CLAUDE_CONFIG_DIR": str(home),
         "ANTHROPIC_BASE_URL": gateway_url(port),
         "ANTHROPIC_AUTH_TOKEN": token,
-        "ANTHROPIC_MODEL": ALIAS,
+        # The main model is named, so the session shows it (/model, /status). Background requests use the
+        # alias, which always means whatever is running, so they never trigger a switch.
+        "ANTHROPIC_MODEL": model.id if model else ALIAS,
+        "ANTHROPIC_DEFAULT_MODEL": model.id if model else ALIAS,   # the picker's "Default" row
         "ANTHROPIC_DEFAULT_OPUS_MODEL": ALIAS,
         "ANTHROPIC_DEFAULT_SONNET_MODEL": ALIAS,
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": ALIAS,
@@ -78,11 +105,15 @@ def claude(port: int, token: str, model: Model | None, context: int, max_output:
     })
     if context:
         env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(context)
-    return ["claude"], env
+    # Passed on the command line, so nothing is written to Claude Code's own settings files.
+    argv = ["claude"]
+    if catalog:
+        argv += ["--settings", json.dumps(claude_picker(catalog, fits or {}, model))]
+    return argv, env
 
 
 def opencode_config(port: int, catalog: list[Model], fits: dict[str, dict], current: Model | None) -> dict:
-    models = {ALIAS: {"name": "current code-on model", "tool_call": True,
+    models = {ALIAS: {"name": "current model", "tool_call": True,
                       "limit": {"context": (fits.get(current.name, {}) if current else {}).get("context") or 32768,
                                 "output": (fits.get(current.name, {}) if current else {}).get("output") or 4096}}}
     for m in catalog:

@@ -88,7 +88,7 @@ class Manager:
                 "gpu_util": self.state.get("gpu_util"), "job": self.info.get("job"),
                 "gpu_type": self.info.get("gpu_type"), "partition": self.info.get("partition"),
                 "max_output": self.max_output, "stats": self.stats, "started_at": self.started_at,
-                "last_activity": self.state.get("last_activity")}
+                "last_activity": self.state.get("last_activity"), "start": self.state.get("start")}
 
     def set_state(self, **kw) -> None:
         old = self.state.get("state")
@@ -271,7 +271,7 @@ class Manager:
         if self.state.get("state") == "switching" and state == "ready" and st.get("model") != self.model.name:
             return  # the watchdog hasn't picked up the switch yet
         if state != "ready":
-            keep = {k: st.get(k) for k in ("host", "port", "context", "gpu_util", "detail", "error", "last_activity")}
+            keep = {k: st.get(k) for k in ("host", "port", "context", "gpu_util", "detail", "start", "error", "last_activity")}
             if self.state.get("state") == "switching" and state in ("starting", "loading") and st.get("model") != self.model.name:
                 return
             self.set_state(state=state, **keep)

@@ -16,7 +16,7 @@ from typing import Optional
 import typer
 from rich.prompt import Prompt
 
-from . import config, daemon, harness, models, paths, transport, ui
+from . import config, daemon, harness, models, paths, slurmjobs, transport, ui
 from .config import ConfigError
 
 app = typer.Typer(add_completion=False, pretty_exceptions_enable=False, no_args_is_help=False, rich_markup_mode=None,
@@ -44,9 +44,10 @@ USAGE = """[bold]code-on[/] [muted]— Claude Code and opencode on your own GPUs
   code-on setup                   first run; re-run to change defaults
   code-on doctor [PROFILE]        check everything, including the login
   code-on models [PROFILE]        models on a target and whether they fit
+  code-on pull [PROFILE] REPO     download a model from Hugging Face (e.g. Qwen/Qwen3-4B)
   code-on profile list|show|add|remove|use
   code-on auth [PROFILE]          log in again after the connection dropped
-  code-on engine install [PROFILE]  build the vLLM env on a target
+  code-on engine install [PROFILE]  build the vLLM env on a target (with precompiled kernels)
   code-on up [PROFILE] -m MODEL   start a model without a harness
   code-on env                     export lines for other tools
   code-on engine remove [PROFILE]   remove the engine env from a target
@@ -134,8 +135,11 @@ def gpu_line(profile: config.Profile, data: dict) -> str:
 
 def pick(profile: config.Profile, data: dict, wanted: str | None) -> models.Model:
     if not data["models"]:
-        dirs = ", ".join(models.model_dirs(profile)) or "none set"
-        fail(f"no models found on {profile.name} (model folders: {dirs}). Set paths.model_dir in the profile.")
+        dirs = models.model_dirs(profile)
+        if not dirs:
+            fail(f"no model folder set for {profile.name}. Set paths.model_dir in the profile.")
+        fail(f"no models found on {profile.name} (model folders: {', '.join(dirs)}). "
+             f"Download one with: code-on pull {profile.name} <org/name>  (e.g. Qwen/Qwen3-4B)")
     if wanted:
         m = models.find(data["models"], wanted)
         if not m:
@@ -163,12 +167,28 @@ def pick(profile: config.Profile, data: dict, wanted: str | None) -> models.Mode
     return m
 
 
+def follow_local(tr, alive_cmd: str, q_dest: str, poll: float, progress) -> None:
+    """Follow a background download on a local or SSH target until its process ends."""
+    with ui.console.status("", spinner="dots", spinner_style="accent") as s:
+        t0 = time.time()
+        while True:
+            rr = tr.run(f"{alive_cmd}; echo; du -sb {q_dest} 2>/dev/null | cut -f1", timeout=60)
+            lines = rr.stdout.split("\n")
+            state, got = lines[0].strip(), (lines[1].strip() if len(lines) > 1 else "")
+            if not state:
+                return
+            s.update(progress(int(got) if got.isdigit() else 0, f"{int(time.time() - t0)}s"))
+            time.sleep(poll)
+
+
 # ---------- waiting for the backend ----------
 def describe(st: dict) -> str:
     s, model = st.get("state"), st.get("model") or ""
     where = st.get("host") or ""
     if s == "queued":
-        return f"queued [muted]({st.get('detail') or 'waiting'}, job {st.get('job')})[/]"
+        why = slurmjobs.explain(st.get("detail") or "", st.get("partition") or "")
+        est = f", SLURM estimates it starts {slurmjobs.nice_time(st['start'])}" if st.get("start") else ""
+        return f"queued: {why}{est} [muted](job {st.get('job')}, SLURM: {st.get('detail') or '-'})[/]"
     if s == "starting":
         return f"starting {model}" + (f" on {where}" if where else "")
     if s == "loading":
@@ -269,19 +289,19 @@ def launch(args: list[str]) -> None:
         ui.warn(w)
     info, st = ensure_backend(profile, model, wait)
     cur = models.find(models.cached(profile.name)["models"], st["model"]) if st.get("model") else None
+    data = models.cached(profile.name)
+    fits = {}
+    for m in data["models"]:
+        f = models.fit_for(profile, m, data["gpus"])
+        f["output"] = min(profile["session"]["max_output_tokens"], max(f.get("context", 0) // 4, 1024))
+        fits[m.name] = f
+    if cur and st.get("context"):
+        fits[cur.name] = {**fits.get(cur.name, {}), "fits": True, "context": st["context"],
+                          "output": st.get("max_output") or 4096}
     if hname == "claude":
         argv, env = harness.claude(info["port"], info["token"], cur, st.get("context") or 0,
-                                   st.get("max_output") or 4096, profile.name)
+                                   st.get("max_output") or 4096, profile.name, data["models"], fits)
     else:
-        data = models.cached(profile.name)
-        fits = {}
-        for m in data["models"]:
-            f = models.fit_for(profile, m, data["gpus"])
-            f["output"] = min(profile["session"]["max_output_tokens"], max(f.get("context", 0) // 4, 1024))
-            fits[m.name] = f
-        if cur and st.get("context"):
-            fits[cur.name] = {**fits.get(cur.name, {}), "fits": True, "context": st["context"],
-                              "output": st.get("max_output") or 4096}
         argv, env = harness.opencode(info["port"], info["token"], data["models"], fits, cur, profile.name)
     argv = [harness.find_binary(argv[0])] + argv[1:] + extra
     if os.environ.get("CODE_ON_DRY_RUN"):
@@ -380,6 +400,148 @@ def models_cmd(profile: Optional[str] = typer.Argument(None),
 
 
 @app.command()
+def pull(first: str = typer.Argument(..., metavar="[PROFILE] REPO"),
+         second: Optional[str] = typer.Argument(None, hidden=True),
+         revision: str = typer.Option("main", "--revision", help="Branch, tag or commit on the Hub."),
+         force: bool = typer.Option(False, "--force", help="Download even if it doesn't fit this profile's GPUs."),
+         no_check: bool = typer.Option(False, "--no-check", help="Skip asking the Hub for sizes and the fit check."),
+         dry_run: bool = typer.Option(False, "--dry-run", help="Show the plan, then stop."),
+         yes: bool = typer.Option(False, "-y", "--yes", help="Don't ask for confirmation.")):
+    """Download a model from the Hugging Face Hub into a profile's model folder.
+
+    Checks first, from this machine, that the repo has safetensors weights and that the model fits
+    the profile's GPU. On SLURM the download runs as a short CPU job.
+    """
+    from . import envbuild, pull as pl, targets
+    pname, rtext = (first, second) if second else (None, first)
+    p = get_profile(pname)
+    try:
+        repo = pl.parse_repo(rtext)
+    except pl.PullError as e:
+        fail(str(e))
+    dirs = models.model_dirs(p)
+    if not dirs:
+        fail(f"the {p.name} profile has no model folder. Set paths.model_dir (code-on profile edit {p.name}).")
+    model_dir = dirs[0]
+
+    files, size, fit = [], 0, None
+    if not no_check:
+        with ui.console.status(f"Asking the Hugging Face Hub about {repo}", spinner="dots"):
+            try:
+                info = pl.hub_info(repo, revision)
+            except pl.PullError as e:
+                fail(str(e))
+        want = pl.wanted(info["files"])
+        if not pl.weights_bytes(want):
+            other = sorted({n.rsplit(".", 1)[-1] for n, _ in info["files"] if n.endswith((".gguf", ".bin", ".pth"))})
+            fail(f"{repo} has no safetensors weights" + (f" (it has {', '.join(other)})" if other else "")
+                 + ". code-on serves safetensors models with vLLM.")
+        files, size = [n for n, _ in want], sum(s for _, s in want)
+    tr = connect(p)
+    data = scan(p, tr)
+    if any(m.name.lower() == repo.lower() for m in data["models"]):
+        ui.ok(f"{repo} is already in {p.name}'s model folders")
+        ui.info(f"[muted]Use it: code-on {p.name} claude -m {models.Model(repo, '', 0).id}[/]")
+        return
+    if not no_check:
+        from .remote.scan import slim
+        m = models.Model(repo, "", pl.weights_bytes(want), slim(info["config"]))
+        gpus = [{**g, "free": g["total"]} for g in data["gpus"]]  # whether it fits the card, not what's free now
+        fit = models.fit_for(p, m, gpus)
+        if not fit["fits"] and not force:
+            fail(f"{repo} doesn't fit {p.name}: {fit['reason']}. Pass --force to download it anyway.")
+
+    r = tr.run(pl.probe(model_dir), timeout=60).stdout.split()
+    if not r or r[0] != "exists":
+        fail(f"the model folder {model_dir} doesn't exist on {p.name}. Create it, or set paths.model_dir.")
+    layout, free = (r[1] if len(r) > 1 else "plain"), (int(r[2]) if len(r) > 2 and r[2].isdigit() else 0)
+    mode, dest = pl.destination(model_dir, layout, repo)
+    if size and free and free < size * 1.05:
+        fail(f"not enough space in {model_dir}: {repo} needs {ui.human_bytes(size)}, {ui.human_bytes(free)} free.")
+
+    where = {"local": "on this machine", "ssh": f"on {p['access']['host']}"}.get(p.kind, "as a CPU job on the cluster")
+    t = ui.table("", "")
+    t.columns[0].style = "muted"
+    t.add_row("model", f"{repo} [muted]({revision})[/]")
+    t.add_row("download", (f"{ui.human_bytes(size)} in {len(files)} files" if size else "whole repo (not checked)"))
+    t.add_row("into", dest + (" [muted](Hugging Face cache)[/]" if mode == "cache" else ""))
+    if free:
+        t.add_row("free space", ui.human_bytes(free))
+    if fit:
+        gpu = f" on {fit['gpu_type']}" if fit.get("gpu_type") else ""
+        t.add_row("fit", (f"[ok]fits[/]{gpu}, up to {ui.human_tokens(fit['context'])} context" if fit["fits"]
+                          else f"[warn]doesn't fit[/] ({fit['reason']})"))
+    t.add_row("runs", where)
+    ui.console.print(t)
+    if dry_run:
+        return
+    if not yes and not typer.confirm("Download it?", default=True):
+        raise typer.Exit(1)
+
+    tg = targets.for_profile(p, tr)
+    pid_name = f"pull-{time.strftime('%Y%m%d-%H%M%S')}"
+    sp, out = f"{tg.sessions()}/{pid_name}.sh", f"{tg.sessions()}/{pid_name}.out"
+    tg.write(sp, pl.script(repo, revision, mode, model_dir, files, pl.hf_bindirs(p), f"{tg.sessions()}/{pid_name}.xet"),
+             "700")
+    if p["type"] == "slurm":
+        parts = slurmjobs.cpu_partitions(tr, p["slurm"]["cpu_partitions"])
+        tg.write(f"{tg.sessions()}/{pid_name}.sbatch",
+                 envbuild.sbatch(sp, out, partition=parts, name="code-on-pull", time="4:00:00"), "700")
+        rr = tr.run(f"sbatch --parsable {shlex.quote(tg.sessions() + '/' + pid_name + '.sbatch')}", timeout=60)
+        if rr.returncode != 0:
+            fail(f"sbatch failed: {rr.stderr.strip()}")
+        job = rr.stdout.strip().split(";")[0]
+        ui.step(f"Submitted download job {job} (CPU, 4 h max, partition {parts}). "
+                "Following it; Ctrl-C stops following, not the job.")
+        ui.info(f"  [muted]log on {p.name}: {out}[/]")
+    else:
+        rr = tr.run(f"nohup setsid bash {shlex.quote(sp)} > {shlex.quote(out)} 2>&1 < /dev/null & echo $!", timeout=30)
+        pid = rr.stdout.strip().splitlines()[-1] if rr.stdout.strip() else ""
+        if not pid.isdigit():
+            fail(f"couldn't start the download: {rr.stderr.strip()}")
+        alive_cmd = f"kill -0 {pid} 2>/dev/null && echo running"
+    q_dest = envbuild.remote_path(dest)
+    poll = 10 if p["type"] == "slurm" else 2
+
+    def progress(have: int, extra: str) -> str:
+        frac = f" of {ui.human_bytes(size)} ({min(have / size, 1):.0%})" if size else ""
+        return f"downloading {repo}: {ui.human_bytes(have)}{frac} [muted]{extra}[/]"
+
+    if p["type"] == "slurm":
+        def on_poll(j, du, elapsed):
+            got = du.strip().splitlines()[-1] if du.strip() else ""
+            return progress(int(got) if got.isdigit() else 0, f"on {j['node'] or '?'} {slurmjobs.fmt_secs(elapsed)}")
+        try:
+            slurmjobs.follow(tr, job, "Download", out, poll=poll,
+                             extra=f"du -sb {q_dest} 2>/dev/null | cut -f1", on_poll=on_poll)
+        except KeyboardInterrupt:
+            ui.console.print()
+            ui.warn(f"Stopped following. Download job {job} keeps going on {p.name}; its log is {out}. "
+                    "Run the same pull again later: it picks up where it is. " + slurmjobs.HELP.format(job=job))
+            raise typer.Exit(130)
+    else:
+        try:
+            follow_local(tr, alive_cmd, q_dest, poll, progress)
+        except KeyboardInterrupt:
+            ui.console.print()
+            ui.warn(f"Stopped following. The download keeps going on {p.name}; its log is {out}. "
+                    "Run the same pull again later: it picks up where it is, and is instant once everything is there.")
+            raise typer.Exit(130)
+    tail = tr.run(f"tail -n 15 {shlex.quote(out)} 2>/dev/null").stdout
+    if "pull done:" not in tail:
+        sys.stdout.write(ui.redact(tail))
+        fail(f"the download didn't finish cleanly; see above (log: {out})")
+    data = scan(p, tr)
+    m = next((m for m in data["models"] if m.name.lower() == repo.lower()), None)
+    if not m:
+        fail(f"downloaded, but the model scan doesn't see {repo} in {model_dir}. Log: {out}")
+    f = models.fit_for(p, m, [{**g, "free": g["total"]} for g in data["gpus"]])
+    ui.ok(f"{repo} downloaded ({ui.human_bytes(m.weights_bytes)})"
+          + (f", fits with up to {ui.human_tokens(f['context'])} context" if f["fits"] else ""))
+    ui.info(f"[muted]Use it: code-on {p.name} claude -m {m.id}[/]")
+
+
+@app.command()
 def up(profile: Optional[str] = typer.Argument(None), model: Optional[str] = typer.Option(None, "-m", "--model"),
        no_wait: bool = typer.Option(False, "--no-wait")):
     """Start a model without a harness (for `code-on env` users)."""
@@ -438,8 +600,12 @@ def status():
     t = ui.table("", "")
     t.columns[0].style = "muted"
     t.add_row("profile", st["profile"])
-    t.add_row("state", f"[{'ok' if st['state'] == 'ready' else 'warn'}]{st['state']}[/]"
-              + (f" [muted]{st['detail']}[/]" if st.get("detail") else ""))
+    if st["state"] == "queued":
+        t.add_row("state", f"[warn]{describe(st)}[/]")
+        t.add_row("", f"[muted]{slurmjobs.HELP.format(job=st.get('job'))} `code-on down` cancels it too.[/]")
+    else:
+        t.add_row("state", f"[{'ok' if st['state'] == 'ready' else 'warn'}]{st['state']}[/]"
+                  + (f" [muted]{st['detail']}[/]" if st.get("detail") else ""))
     if st.get("model"):
         t.add_row("model", f"{st['model']} [muted]as {st['served_name']}[/]")
     if st.get("host"):
@@ -719,11 +885,15 @@ def profile_use(name: str):
 @engine_app.command("install")
 def engine_install(profile: Optional[str] = typer.Argument(None),
                    package: str = typer.Option("vllm", "--package", help="Package spec, e.g. vllm==0.28.0."),
-                   upgrade: bool = typer.Option(False, "--upgrade", help="Rebuild even if an env already works.")):
+                   upgrade: bool = typer.Option(False, "--upgrade", help="Rebuild even if an env already works."),
+                   no_kernels: bool = typer.Option(False, "--no-kernels",
+                                                   help="Skip FlashInfer's precompiled kernels (the engine then compiles them at startup).")):
     """Build your vLLM env on a target with uv, unless one is already there.
 
     Goes in env_root if that folder exists (on hpc /ceph/python_envs/<username>), else in env_fallback
-    (~/python_envs). One env works on every GPU type, so this needs no GPU.
+    (~/python_envs). One env works on every GPU type, so this needs no GPU. Also adds FlashInfer's
+    precompiled kernels (FlashInfer's installer), to a new env or to an existing one that lacks them,
+    so engines don't compile them at startup.
     """
     from . import envbuild, targets
     p = get_profile(profile)
@@ -737,18 +907,28 @@ def engine_install(profile: Optional[str] = typer.Argument(None),
             fail(f"engine.vllm in the {p.name} profile points at {path}, which isn't there. "
                  f'Fix the path, or set engine.vllm = "auto" to use code-on\'s own env.')
         ui.ok(f"{p.name} uses the vLLM at {path} (engine.vllm); nothing to install")
+        ui.info(f"[muted]code-on doesn't change a vLLM it didn't install. If that vLLM's startup log says FlashInfer's "
+                f"precompiled kernels are missing, run `{path} download-kernels` yourself on a machine with a GPU "
+                f"(older vLLM versions don't have that command; a current one does).[/]")
         ui.info(f'[muted]For code-on\'s own env instead, set engine.vllm = "auto" in the profile and run this again.[/]')
         return
-    script = envbuild.script(roots[0], roots[-1], package, uv_module=p["target"]["uv_module"], upgrade=upgrade)
+    script = envbuild.script(roots[0], roots[-1], package, uv_module=p["target"]["uv_module"], upgrade=upgrade,
+                             kernels=not no_kernels)
+    adding = False
     if not upgrade:  # a quick look first, so an existing env never costs a build or a SLURM job
-        cands = " ".join(envbuild.remote_path(f"{r}/{envbuild.LINK}/bin/vllm") for r in roots)
-        found = tr.run(f'for f in {cands}; do [ -x "$f" ] && {{ echo "$f"; break; }}; done; true').stdout.strip()
+        found = tr.run(envbuild.quick_check(roots)).stdout.strip()
         if found:
-            ui.ok(f"Engine already installed on {p.name}: {found}")
-            ui.info("[muted]Rebuild with: code-on engine install " + p.name + " --upgrade[/]")
-            return
+            exe, kern = found.rsplit(" ", 1)
+            if kern == "kernels-ok" or no_kernels:
+                ui.ok(f"Engine already installed on {p.name}: {exe}")
+                ui.info("[muted]Rebuild with: code-on engine install " + p.name + " --upgrade[/]")
+                return
+            ui.step(f"Engine already installed on {p.name} ({exe}); adding FlashInfer's precompiled kernels "
+                    "so it doesn't compile them at startup (skip with --no-kernels)")
+            adding = True
     if p["type"] != "slurm":
-        ui.step(f"Installing {package} on {p.name} (in {roots[0]} if it exists, else {roots[-1]})")
+        if not adding:
+            ui.step(f"Installing {package} on {p.name} (in {roots[0]} if it exists, else {roots[-1]})")
         r = tr.run("bash -s", input=script, timeout=3600)
         sys.stdout.write(ui.redact(r.stdout[-3000:]))
         if r.returncode != 0:
@@ -759,28 +939,30 @@ def engine_install(profile: Optional[str] = typer.Argument(None),
     t.install()
     sp, out = f"{t.sessions()}/install.sh", f"{t.sessions()}/install.out"
     t.write(sp, script, "700")
-    t.write(f"{t.sessions()}/install.sbatch", envbuild.sbatch(sp, out), "700")
+    parts = slurmjobs.cpu_partitions(tr, p["slurm"]["cpu_partitions"])
+    t.write(f"{t.sessions()}/install.sbatch", envbuild.sbatch(sp, out, partition=parts), "700")
     r = tr.run(f"sbatch --parsable {shlex.quote(t.sessions() + '/install.sbatch')}")
     if r.returncode != 0:
         fail(f"sbatch failed: {r.stderr.strip()}")
     job = r.stdout.strip().split(";")[0]
-    ui.step(f"Submitted install job {job} (CPU, 1 h max). Following it; Ctrl-C stops following, not the job.")
+    ui.step(f"Submitted install job {job} (CPU, 1 h max, partition {parts}). "
+            "Following it; Ctrl-C stops following, not the job.")
+    ui.info(f"  [muted]log on {p.name}: {out}[/]")
     try:
-        with ui.console.status(f"install job {job}", spinner="dots") as s:
-            while True:
-                q = tr.run(f"squeue -h -j {job} -o %T").stdout.strip()
-                if not q:
-                    break
-                s.update(f"install job {job}: {q.lower()}")
-                time.sleep(10)
+        slurmjobs.follow(tr, job, "Install", out)
     except KeyboardInterrupt:
+        ui.console.print()
+        ui.warn(f"Stopped following. Install job {job} keeps going on {p.name}; its log is {out}. "
+                f"Running `code-on engine install {p.name}` again once it's done is instant. "
+                + slurmjobs.HELP.format(job=job))
         raise typer.Exit(130)
     tail = tr.run(f"tail -n 20 {shlex.quote(out)}").stdout
-    sys.stdout.write(ui.redact(tail))
     if "vllm ready:" in tail:
         ui.ok("Engine ready")
     else:
-        fail("the install job didn't finish cleanly; see the output above")
+        sys.stdout.write(ui.redact(tail))
+        how = slurmjobs.final_state(tr, job)
+        fail(f"the install job didn't finish cleanly{f' ({how})' if how else ''}; see the output above (log: {out})")
 
 
 @engine_app.command("remove")

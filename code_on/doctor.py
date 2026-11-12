@@ -120,12 +120,18 @@ def run(profile_name: str | None, offline: bool) -> bool:
             path = p.expand(own)
             ok = tr.run(f"[ -x {envbuild.remote_path(path)} ] && echo ok").stdout.strip() == "ok"
             e = f"{path} (engine.vllm)" if ok else ""
-        else:
-            globs = " ".join(f"{r}/code-on-vllm/bin/vllm" for r in p.env_roots())
-            e = tr.run(f"ls -d {globs} 2>/dev/null | head -n1").stdout.strip()
+        kern = ""
+        if own in ("", "auto"):
+            found = tr.run(envbuild.quick_check(p.env_roots())).stdout.strip()
+            e, kern = found.rsplit(" ", 1) if found else ("", "")
         where = e or facts.get("vllm", "")
         hint = "run: code-on engine install" + (f" {p.name}" if profile_name else "")
         rep.add("ok" if where else "warn", "vllm", where or ("not on the login host (fine if the env is built); " if p["type"] == "slurm" else "not found; ") + ("" if where else hint))
+        if kern == "kernels-ok":
+            rep.add("ok", "kernels", "FlashInfer precompiled kernels installed (or not needed)")
+        elif kern == "kernels-missing":
+            rep.add("warn", "kernels", "FlashInfer's precompiled kernels are missing, so each engine start compiles "
+                                       f"them (a minute or more); {hint}")
     try:
         data = models.scan(p, tr, gpus=p["type"] != "slurm")
         dirs = ", ".join(models.model_dirs(p)) or "none set"

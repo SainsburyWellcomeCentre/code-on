@@ -13,5 +13,10 @@ if [ -z "$id" ] && [ -n "$user" ]; then
 fi
 pid=$(cat "$D/$id.pid" 2>/dev/null) || exit 0
 kill -0 "$pid" 2>/dev/null || exit 0
-if [ -f "$D/pending" ]; then st=PENDING; node=""; reason=Priority; else st=RUNNING; node=$(hostname); reason=None; fi
-case $fmt in "%T") echo $st;; *) echo "$st|$node|$reason";; esac
+if [ -f "$D/pending" ]; then st=PENDING; node=""; reason=Priority; start=2099-01-01T12:00:00
+else st=RUNNING; node=$(hostname); reason=None; start=N/A; fi
+case $fmt in
+  "%T") echo $st;;
+  "%T|%r|%S|%M|%N|%P") echo "$st|$reason|$start|0:05|$node|fake";;
+  *) echo "$st|$node|$reason";;
+esac

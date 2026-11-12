@@ -6,6 +6,8 @@ import time
 
 import httpx
 
+from conftest import fake_engine_command
+
 
 def anthropic(base, token, model="claude-sonnet-4", stream=False, content="hi", max_tokens=32000):
     return httpx.post(f"{base}/v1/messages", headers={"x-api-key": token, "anthropic-version": "2023-06-01"},
@@ -157,7 +159,8 @@ def test_dry_run_launch_env(code_on, local_profile):
     r = code_on("fake", "claude", "-p", "hi", env={"CODE_ON_DRY_RUN": "1"})
     out = json.loads(r.stdout.strip().splitlines()[-1])
     assert out["argv"][-2:] == ["-p", "hi"]
-    assert out["env"]["ANTHROPIC_MODEL"] == "code-on"
+    assert out["env"]["ANTHROPIC_MODEL"] == "qwen3-tiny"                       # /model shows the real name
+    assert out["argv"][1] == "--settings" and '"label": "Qwen3-Tiny"' in out["argv"][2]
     r = code_on("fake", "opencode", "run", "x", env={"CODE_ON_DRY_RUN": "1"})
     out = json.loads(r.stdout.strip().splitlines()[-1])
     assert out["argv"][1:3] == ["-m", "code-on/qwen3-tiny"]
@@ -333,3 +336,58 @@ def test_setup_defaults_never_adopts_a_vllm_by_itself(code_on, tmp_path):
     import tomllib
     prof = tomllib.loads((code_on.profiles / "workstation.toml").read_text())
     assert prof.get("engine", {}).get("vllm", "auto") == "auto"
+
+
+# ---------- precompiled kernels and loading stages ----------
+def _env_without_kernels(root):
+    """An engine env whose python fails the kernel check until its vllm's download-kernels has run."""
+    b = root / "code-on-vllm-20261112-0000" / "bin"
+    b.mkdir(parents=True)
+    (b / "python").write_text('#!/bin/sh\nd=$(dirname "$0")\n'
+                              '[ "$1 $2" = "-m flashinfer" ] && { touch "$d/../kernels"; exit 0; }\n'
+                              'case "$*" in *flashinfer-cubin*) [ -e "$d/../kernels" ]; '
+                              'exit $?;; *install-cubin-wheel*) echo install-cubin-wheel; exit 0;; esac\necho vllm fake\n')
+    (b / "vllm").write_text('#!/bin/sh\necho "RuntimeError: Failed to infer device type" >&2; exit 1\n')
+    for f in ("python", "vllm"):
+        (b / f).chmod(0o755)
+    (root / "code-on-vllm").symlink_to("code-on-vllm-20261112-0000")
+    return b.parent
+
+
+def test_engine_install_adds_missing_kernels_and_doctor_shows_them(code_on, local_profile, tmp_path):
+    env = _env_without_kernels(tmp_path / "fast")
+    code_on.write_profile("box", f'type = "local"\n[paths]\nenv_root = "{tmp_path}/fast"\nenv_fallback = "{tmp_path}/fb"\n')
+    d = code_on("doctor", "box", check=False).stdout
+    assert "kernels" in d and "missing" in d
+    r = code_on("engine", "install", "box", "--no-kernels")
+    assert "already installed" in r.stdout and not (env / "kernels").exists()
+    r = code_on("engine", "install", "box")
+    assert "adding FlashInfer" in r.stdout and "Engine ready" in r.stdout, r.stdout + r.stderr
+    assert (env / "kernels").exists() and not (tmp_path / "fb").exists()
+    assert "precompiled kernels installed" in code_on("doctor", "box", check=False).stdout
+    assert "already installed" in code_on("engine", "install", "box").stdout
+
+
+def test_status_shows_the_loading_stage(code_on, models_dir, tmp_path):
+    code_on("setup", "--defaults")
+    code_on.write_profile("slow", f'''
+type = "local"
+[paths]
+model_dir = "{models_dir}"
+[engine]
+name = "custom"
+command = {fake_engine_command(delay=6)}
+fixed_context = 32768
+''')
+    code_on("up", "slow", "-m", "qwen3-tiny", "--no-wait")
+    t0, seen = time.time(), set()
+    while time.time() - t0 < 30:
+        st = code_on.status()
+        if st.get("state") == "loading" and st.get("detail"):
+            seen.add(st["detail"])
+        if st.get("state") == "ready":
+            break
+        time.sleep(0.2)
+    assert "loading weights 1/2" in seen, seen
+    assert st["state"] == "ready" and not st.get("detail")
+    assert "loading weights 1/2" not in code_on("status").stdout

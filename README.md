@@ -37,7 +37,7 @@ code-on setup                                       # asks for each default; Ent
 You don't install code-on or a harness there. code-on needs `python3` on the host, then builds the engine with one command run **from the client**:
 
 ```bash
-code-on engine install hpc            # SLURM: one short CPU job (4 CPUs, 16 GB, 1 h max)
+code-on engine install hpc            # SLURM: one short CPU job (4 CPUs, 16 GB, 1 h max); see "Checking SLURM jobs"
 code-on engine install workstation    # SSH host or this machine: runs directly
 ```
 
@@ -52,6 +52,8 @@ Sessions look in the same two places, in the same order. On the `workstation` pr
 The env is a plain uv venv, never `~/.local`. It needs no GPU and no GPU type: the vLLM and PyTorch wheels carry kernels for every current NVIDIA architecture, so one env serves every GPU a job lands on.
 
 Each install goes into a new dated folder (`code-on-vllm-20261112-1530`). After the build, code-on imports vLLM as a check, and only then moves the `code-on-vllm` link to the new folder. A broken build never becomes current, sessions already running keep the folder they started from, and the previous folder stays for rollback (delete it when you like).
+
+**Precompiled kernels.** vLLM uses FlashInfer, which otherwise compiles some kernels the first time an engine starts on a machine. That can add a minute or more to a start, and on a cluster every job may land on a fresh node. On a node without the CUDA compiler, FlashInfer may be switched off altogether. So after installing vLLM, `engine install` runs FlashInfer's own installer in the env (`python -m flashinfer download-kernels`, which is what `vllm download-kernels` runs). It doesn't use `vllm download-kernels` itself, because the vllm command looks for a GPU as it starts and fails on a CPU-only node such as the install job's. That adds FlashInfer's `flashinfer-cubin` wheel, plus `flashinfer-jit-cache` when the env's CUDA is 12.9 or newer, both pinned to the env's FlashInfer version and installed inside the env. Running `engine install` on an env that's already there adds them if they're missing, and otherwise does nothing. `code-on doctor` shows whether they're installed. This step is best effort: if the download fails, the engine still works and just starts slower. `--no-kernels` skips it. If you point `engine.vllm` at your own vLLM, code-on leaves it alone; run `<that vllm> download-kernels` yourself if its log asks for it. Older vLLM versions don't have that command (you get `invalid choice: 'download-kernels'`); a current vLLM, such as code-on's own env, does. Note that plain `vllm` runs whichever vLLM is first on your PATH, which may not be code-on's env (`<env_root>/code-on-vllm/bin/vllm`).
 
 **Already have vLLM on the machine?** Point the profile at it instead of building a second copy:
 
@@ -72,6 +74,28 @@ uv's cache and the Python it downloads also go in `.code-on-uv/`. Everything cod
 The first time a session starts, code-on copies three standard-library Python files (`watchdog.py`, `scan.py`, `fit.py`) to the profile's `run_dir`. On a cluster, `run_dir` must be visible from the compute nodes. code-on copies them again only when they change.
 
 **Models** are used where they are and never copied. Put HF-format models (plain folders or the HF cache layout) in the profile's `model_dir`. For `hpc` that's `/ceph/harris/ai/models`, and `extra_model_dirs` adds more folders. The `hpc` profile skips GPUs below compute capability 8.0 (`slurm.min_compute_cap`), because vLLM support for older cards is weak.
+
+## Getting new models
+
+```bash
+code-on pull workstation Qwen/Qwen3-4B          # into the workstation's model folder
+code-on pull hpc Qwen/Qwen3-4B --dry-run        # show the plan only
+code-on pull hpc Qwen/Qwen3-4B                  # on hpc: one short CPU job
+```
+
+Give a Hugging Face model id (`org/name`, or its huggingface.co URL). Then:
+
+1. **Check, before downloading anything.** From your machine, code-on asks the Hub for the repo's file list and `config.json`. It refuses a repo without safetensors weights (vLLM's format; GGUF isn't served), and a model that can't fit the profile's GPU, or any of its GPU types on hpc, with at least `min_context`. `--force` downloads it anyway, and `--no-check` skips the Hub lookup.
+2. **Pick the place.** The model goes in the profile's first model folder (`paths.model_dir`). If that folder is a Hugging Face cache (it has `hub/` or `models--*` inside), the model goes in the cache. Otherwise it goes in `<model_dir>/<org>/<name>`. Either way the scan finds it under its repo name. code-on also checks the free space there.
+3. **Download on the target**, with the `hf` command from the engine env (so run `engine install` first), fetching only what vLLM needs. Duplicate `.bin`, `.pth`, GGUF and ONNX copies stay on the Hub. The download runs in the background (`nohup` on this machine or an SSH host, a `code-on-pull` CPU job of up to 4 hours on SLURM), so a dropped connection doesn't stop it. code-on shows progress. Ctrl-C stops following, not the download, and running the same `pull` again picks up where it left off.
+
+**No models yet?** `code-on claude` stops and tells you to pull one first, because there's nothing to start. Pull from a terminal, then start the session.
+
+**During a session**, you can pull from inside Claude Code with its shell prefix: `! code-on pull workstation Qwen/Qwen3-4B -y` (`-y` because there's no prompt to answer there). When it's done, `/switch qwen3-4b` or `code-on switch qwen3-4b` starts it. The `/model` list is fixed when the session starts, so a model pulled during the session appears there from the next session on. You can still type `/model qwen3-4b` to switch to it.
+
+**Finding model ids.** The id is the `org/name` part of the model's page, e.g. `https://huggingface.co/Qwen/Qwen3-4B` is `Qwen/Qwen3-4B`. Browse https://huggingface.co/models with the "Text Generation" task and the "Safetensors" library filters. Instruct or chat models suit coding agents; skip `-Base` and `GGUF` repos. Families with tuned tool-calling settings are Qwen3, Qwen3-Coder, Qwen2.5, gpt-oss, Llama 3, Mistral/Devstral and Gemma (`code_on/catalog.toml`); others run with a generic fallback. `--dry-run` tells you whether a model fits before anything downloads.
+
+Gated models (Llama, some Gemma) need your Hugging Face login on the target: accept the model's terms on huggingface.co, then run `hf auth login` on the target once. For the check from your machine, set `HF_TOKEN`, or pass `--no-check`. Downloaded models are yours: `code-on uninstall` never removes them.
 
 ## First run, and checking it works
 
@@ -99,7 +123,7 @@ code-on models hpc                     # models in model_dir and the GPU type ea
 code-on hpc claude -m <small model>    # submits a GPU job, waits through the queue, opens claude
 ```
 
-While the session runs, `code-on status` in another terminal shows the job, node and state. Quit claude and code-on cancels the job; `code-on status` should then show nothing running. If anything looks stuck, `code-on down` stops everything, and `code-on logs --engine` shows the engine's log from the target.
+While the job waits in the SLURM queue, code-on says why in plain words (see Checking SLURM jobs). While a model starts, code-on shows what the engine is doing (loading weights 3/18, compiling, capturing CUDA graphs, and so on), read from the engine's log; `code-on status` shows the same. A first start of a large model can take a few minutes. Later starts reuse vLLM's compile caches and are much faster. While the session runs, `code-on status` in another terminal shows the job, node and state. Quit claude and code-on cancels the job; `code-on status` should then show nothing running. If anything looks stuck, `code-on down` stops everything, and `code-on logs --engine` shows the engine's log from the target.
 
 ## Commands
 
@@ -110,11 +134,12 @@ While the session runs, `code-on status` in another terminal shows the job, node
 | `code-on status` | Model, host, context, traffic. |
 | `code-on down` | Stop the model (cancels the SLURM job), the gateway and SSH connections. Quitting the harness does this too. |
 | `code-on models [PROFILE]` | Models on a target and whether they fit. |
+| `code-on pull [PROFILE] REPO` | Download a model from Hugging Face into the profile's model folder, after checking it fits (see Getting new models). |
 | `code-on logs [--engine]` | Gateway log, or the engine log from the target. |
 | `code-on auth [PROFILE]` | Log in again after the connection dropped. |
 | `code-on up [PROFILE] -m MODEL` | Start a model without a harness. |
 | `code-on env` | `export` lines for other tools (OpenAI and Anthropic variables). |
-| `code-on engine install [PROFILE] [--upgrade]` | Build your vLLM env on a target (in `env_root` if it exists, else `~/python_envs`), unless it's already there. No GPU needed. |
+| `code-on engine install [PROFILE] [--upgrade] [--no-kernels]` | Build your vLLM env on a target (in `env_root` if it exists, else `~/python_envs`), unless it's already there, with FlashInfer's precompiled kernels (added to an existing env if missing). No GPU needed. |
 | `code-on profile list\|show\|add\|edit\|remove\|use` | Manage profiles. |
 | `code-on engine remove [PROFILE]` | Remove the engine env code-on built on a target, nothing else. |
 | `code-on uninstall [--target PROFILE]` | Remove code-on cleanly (see Uninstall). |
@@ -124,7 +149,7 @@ While the session runs, `code-on status` in another terminal shows the job, node
 Three ways, all through the same gateway, so the harness never needs restarting:
 
 - `code-on switch qwen3-4b` from any terminal.
-- In Claude Code: `/switch qwen3-4b`, or `/model qwen3-4b`.
+- In Claude Code: `/model` lists the models that fit this profile, by name, with their context; pick one. `/model qwen3-4b` and `/switch qwen3-4b` work too. Claude's own models aren't listed, since they aren't served here.
 - In opencode: pick another model in the model list.
 
 A switch costs one cold start, and the next turn reprocesses the whole conversation. If the conversation is longer than the new model's context, code-on tells you to compact first.
@@ -199,6 +224,48 @@ route = "auto"                       # auto | jump | direct
 
 `code-on down` stops everything immediately.
 
+## Checking SLURM jobs
+
+code-on follows its own jobs for you. While `engine install`, `pull` or a session waits for SLURM, it says what the job is waiting for, in plain words, with SLURM's own reason and start estimate next to it:
+
+```
+› Submitted install job 4036681 (CPU, 1 h max, partition cpu,cpu_backfill). Following it; Ctrl-C stops following, not the job.
+› Install job 4036681 is waiting in the queue: other jobs are ahead of it in the queue (SLURM: Priority)
+  SLURM estimates it starts at 15:40 (a guess that moves as other jobs finish)
+› Install job 4036681 started on <node> after 12m00s in the queue
+  building: /ceph/python_envs/<username>/code-on-vllm-20261112-1530
+  Resolved 160 packages in 2.10s
+  ...
+  vllm ready: ...
+```
+
+**Which partition.** Install and download jobs need no GPU. They are submitted to every partition in `slurm.cpu_partitions` (default `["cpu", "cpu_backfill"]`) that the cluster has, and SLURM starts them in whichever can run them first. At SWC, `cpu_backfill` runs CPU jobs in the gaps on the GPU nodes, so the job still starts when the `cpu` nodes are down or busy. A backfill job may be stopped if the GPU node is needed. That's harmless: a half-built env never becomes current, and running the same command again picks up. To use only `cpu`, set `cpu_partitions = ["cpu"]` in the profile's `[slurm]` section.
+
+It prints a new line only when something changes (a different reason, the job starting, each step of the job's log). For a session, `code-on status` shows the same explanation. Ctrl-C stops following and leaves the job running. Run the same command again later to pick it up, or cancel the job.
+
+To look for yourself, log in to `hpc-gw2` (`ssh -J <username>@ssh.swc.ucl.ac.uk <username>@hpc-gw2`) and use:
+
+| Command | What it shows or does |
+|---|---|
+| `squeue --me` | Your jobs. `ST` is the state: `PD` pending, `R` running, `CG` finishing. The last column is the node, or the reason a pending job waits. |
+| `squeue -j <job> --start` | Why a pending job waits, and SLURM's estimate of when it starts. |
+| `scontrol show job <job>` | Everything about one job: partition, resources asked for, reason, log path. |
+| `sinfo -s` | Each partition's nodes as allocated/idle/other/total. |
+| `sinfo -p <partition> -N -l` | Each node of a partition with its state and the reason it's down or drained. |
+| `sacct --me -S today` | Your jobs from today, including finished ones, with their final state and exit code. |
+| `scancel <job>` | Cancel one job. |
+| `scancel --me -n code-on-install` | Cancel your jobs with that name (code-on's names all start with `code-on-`). |
+
+Common reasons a job waits:
+
+- **`Priority`**: other jobs are ahead of it.
+- **`Resources`**: it's next, waiting for a node with enough free CPUs, memory or GPUs.
+- **`ReqNodeNotAvail`**: every node it could use is down, drained or reserved (often maintenance). It starts when they come back.
+- **`QOSMax…PerUser…`** and the like: you're at a per-user limit. It starts when one of your other jobs ends.
+- **`PartitionTimeLimit`**: it asks for more time than the partition allows, so it will never start. Cancel it.
+
+`code-on down` cancels a session's job. `code-on uninstall` cancels every `code-on-*` job of yours.
+
 ## Logins
 
 Each profile has `auth = "prompt" | "credentials" | "key"`. `code-on setup` asks for a default login method, which new profiles get (the `hpc` profile never gets `key`, since SWC has no key login). A profile on this machine (empty `host`) needs no login at all.
@@ -265,15 +332,15 @@ It shows the full list and asks before removing anything. Then, in this order:
 
 1. **Stops the model and the gateway**, cancelling the SLURM job if one is running.
 2. **On each `--target` host** (this logs in, like any other command):
-   - removes `code-on-vllm`, every `code-on-vllm-<date>` build and `.code-on-uv` from `env_root` and `env_fallback`;
-   - removes `run_dir` (`~/.code-on`: helper files, session files, logs);
-   - cancels any SLURM job of yours whose name starts with `code-on-`.
+   - removes `code-on-vllm`, every `code-on-vllm-<date>` build (with the precompiled kernels inside) and `.code-on-uv` from `env_root` and `env_fallback`;
+   - removes `run_dir` (`~/.code-on`: helper files, session files, logs, `pull` scripts and logs);
+   - cancels any SLURM job of yours whose name starts with `code-on-` (sessions, `code-on-install`, `code-on-pull`).
    
    This runs before anything on your machine is deleted, because logging in needs your credentials file. If it fails, nothing local is removed, and you can fix the problem and run it again.
 3. **On this machine**, removes `~/.config/code-on/`, `~/.local/state/code-on/` (including code-on's conversation history), `~/.local/share/code-on/` and your credentials file (even if you moved it), plus code-on's SSH connection sockets.
 4. **Uninstalls the program** with `uv tool uninstall code-on`, if that's how it was installed.
 
-It removes those exact names and nothing else. Your other envs in `/ceph/python_envs/<username>`, that folder itself, your model folders, your own SLURM jobs, and your own `claude` and `opencode` setup are never touched.
+It removes those exact names and nothing else. Your other envs in `/ceph/python_envs/<username>`, that folder itself, your model folders (including models downloaded with `code-on pull`), your own SLURM jobs, and your own `claude` and `opencode` setup are never touched.
 
 Options:
 - `--keep-config` keeps your settings, profiles and credentials, for a reinstall.

@@ -202,4 +202,6 @@ class H(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+if args.delay:  # a line like vLLM's, so tests can see the watchdog report the loading stage
+    print("Loading safetensors checkpoint shards:  50% Completed | 1/2 [00:01<00:01,  1.00it/s]", flush=True)
 ThreadingHTTPServer((args.host, args.port), H).serve_forever()

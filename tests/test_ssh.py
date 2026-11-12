@@ -136,6 +136,8 @@ partitions = ["gpu"]
     code_on("up", "cluster", "-m", "qwen3-tiny", "--no-wait")
     st = code_on.wait_state("queued", timeout=20)
     job = st["job"]
+    assert st["detail"] == "Priority" and st["start"] == "2099-01-01T12:00:00"
+    assert "queued: other jobs are ahead of it" in code_on("status").stdout
     assert st["gpu_type"] == "tiny_gpu" and st["partition"] == "gpu"
     args = (state / f"{job}.args").read_text()
     script = (state / f"{job}.script").read_text()
@@ -217,3 +219,37 @@ partitions = ["gpu"]
     finally:
         subprocess.run([str(FAKE_SLURM / "scancel"), mine])
         shutil.rmtree(state, ignore_errors=True)
+
+
+def test_pull_on_slurm_runs_as_a_cpu_job(code_on, models_dir, tmp_path, ssh_setup):
+    from test_pull import CONFIG, TINY, Hub, fake_hf
+    state = FAKE_SLURM / "state"
+    shutil.rmtree(state, ignore_errors=True)
+    real = tmp_path / "envs" / "code-on-vllm-20261112-0000"
+    fake_hf(real / "bin")
+    (tmp_path / "envs" / "code-on-vllm").symlink_to(real.name)
+    hub = Hub()
+    hub.repos["Org/Tiny-Chat"] = {"files": TINY, "config": CONFIG}
+    extra = f'''
+[target]
+path_prefix = "{FAKE_SLURM}"
+[[slurm.gpu_types]]
+gres = "tiny_gpu"
+vram_gb = 10
+compute_cap = "8.9"
+partitions = ["gpu"]
+'''
+    code_on.write_profile("cluster", profile(models_dir, tmp_path, ssh_setup, kind="slurm",
+                                             jumps='["fakejump"]', chain="proxyjump", extra=extra))
+    try:
+        r = code_on("pull", "cluster", "Org/Tiny-Chat", "-y", env={"HF_ENDPOINT": hub.url})
+    finally:
+        hub.server.shutdown()
+    assert "Submitted download job" in r.stdout and "Org/Tiny-Chat downloaded" in r.stdout, r.stdout + r.stderr
+    assert "fits on tiny_gpu" in r.stdout and "as a CPU job" in r.stdout
+    assert "downloading Org/Tiny-Chat" in r.stdout                           # the job's log lines are shown
+    script = next(state.glob("*.script")).read_text()
+    assert "#SBATCH --job-name=code-on-pull" in script and "#SBATCH --partition=cpu" in script
+    assert "--gres" not in script                                           # no GPU for a download
+    assert (models_dir / "Org/Tiny-Chat/model.safetensors").exists()
+    assert list((tmp_path / "remote-run" / "sessions").glob("pull-*.out"))  # in run_dir, which uninstall removes

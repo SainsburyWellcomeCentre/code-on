@@ -336,13 +336,33 @@ def test_claude_env_is_private_and_complete(home):
     from code_on import harness, models
     m = models.Model("Qwen3-Tiny", "/x", 1, {})
     argv, env = harness.claude(4000, "tok", m, 32768, 4096, "fake")
-    assert argv == ["claude"]
+    assert argv == ["claude"]   # no catalog given: no picker rows
     assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:4000" and env["ANTHROPIC_AUTH_TOKEN"] == "tok"
     assert env["CLAUDE_CONFIG_DIR"].startswith(str(home))
     assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "32768" and env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "4096"
     assert "ANTHROPIC_API_KEY" not in env
     switch = Path(env["CLAUDE_CONFIG_DIR"]) / "commands" / "switch.md"
     assert "switch $ARGUMENTS" in switch.read_text()
+    assert env["ANTHROPIC_MODEL"] == env["ANTHROPIC_DEFAULT_MODEL"] == "qwen3-tiny"   # named, not the alias
+    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == env["CLAUDE_CODE_SUBAGENT_MODEL"] == "code-on"  # never switch
+
+
+def test_claude_model_picker_lists_models_by_name(home):
+    import json
+    from code_on import harness, models
+    a, b, c = (models.Model(n, "/x", 1, {}) for n in ("Qwen3-Tiny", "Llama-3-Mini", "Huge"))
+    fits = {"Qwen3-Tiny": {"fits": True, "context": 32768}, "Llama-3-Mini": {"fits": True, "context": 65536,
+            "gpu_type": "l40s"}, "Huge": {"fits": False}}
+    argv, env = harness.claude(4000, "tok", a, 32768, 4096, "fake", [a, b, c], fits)
+    assert argv[:2] == ["claude", "--settings"]
+    picker = json.loads(argv[2])["modelPicker"]
+    assert picker["replaceBuiltInOptions"] is True                                   # no Claude lineup
+    rows = {r["model"]: r for r in picker["options"]}
+    assert set(rows) == {"qwen3-tiny", "llama-3-mini"}                               # only models that fit
+    assert rows["qwen3-tiny"]["label"] == "Qwen3-Tiny" and "running now" in rows["qwen3-tiny"]["description"]
+    assert "64k context" in rows["llama-3-mini"]["description"] and "l40s" in rows["llama-3-mini"]["description"]
+    assert "code-on" not in argv[2]
+    assert not (Path(env["CLAUDE_CONFIG_DIR"]) / "settings.json").exists()           # nothing written to settings
 
 
 def test_opencode_config(home):
@@ -354,7 +374,7 @@ def test_opencode_config(home):
     prov = cfg["provider"]["code-on"]
     assert prov["options"]["baseURL"] == "http://127.0.0.1:4000/v1"
     assert prov["options"]["apiKey"] == "{env:CODE_ON_TOKEN}"
-    assert set(prov["models"]) == {"code-on", "qwen3-tiny"}
+    assert set(prov["models"]) == {"code-on", "qwen3-tiny"} and prov["models"]["code-on"]["name"] == "current model"
     assert cfg["model"] == "code-on/qwen3-tiny" and cfg["small_model"] == "code-on/code-on"
     argv, env = harness.opencode(4000, "tok", [a, b], fits, a, "fake")
     assert env["OPENCODE_CONFIG"].startswith(str(home)) and env["XDG_DATA_HOME"].startswith(str(home))
@@ -716,3 +736,240 @@ def test_watchdog_expands_home_in_engine_vllm(monkeypatch):
     wd = watchdog.Watchdog.__new__(watchdog.Watchdog)
     argv = wd.resolve_bin({"argv": ["nice", "~/.local/bin/vllm", "serve", "/models/x"]})
     assert argv[1] == os.path.expanduser("~/.local/bin/vllm") and argv[3] == "/models/x"
+
+
+# ---------- FlashInfer's precompiled kernels (engine install) ----------
+def _site(root: Path, flashinfer=None, cubin=None, jit=None, cuda=None) -> Path:
+    """A fake site-packages: dist-info metadata plus empty packages, enough for KCHECK."""
+    root.mkdir(parents=True, exist_ok=True)
+    for dist, mod, ver in (("flashinfer_python", "flashinfer", flashinfer), ("flashinfer_cubin", "flashinfer_cubin", cubin),
+                           ("flashinfer_jit_cache", "flashinfer_jit_cache", jit)):
+        if ver:
+            (root / mod).mkdir(exist_ok=True)
+            (root / mod / "__init__.py").write_text("")
+            di = root / f"{dist}-{ver}.dist-info"
+            di.mkdir(exist_ok=True)
+            (di / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {dist.replace('_', '-')}\nVersion: {ver}\n")
+    if cuda:
+        (root / "torch").mkdir(exist_ok=True)
+        (root / "torch" / "__init__.py").write_text("")
+        (root / "torch" / "version.py").write_text(f"__version__ = '2.9.0'\ncuda: Optional[str] = '{cuda}'\n")
+    return root
+
+
+@pytest.mark.parametrize("kw,ok", [
+    ({}, True),                                                                       # no FlashInfer: nothing needed
+    ({"flashinfer": "0.7.2.post1", "cuda": "12.8"}, False),                           # kernels missing
+    ({"flashinfer": "0.7.2.post1", "cubin": "0.7.2.post1", "cuda": "12.8"}, True),    # old CUDA: cubin is enough
+    ({"flashinfer": "0.7.2.post1", "cubin": "0.7.2.post1", "cuda": "13.0"}, False),   # CUDA 12.9+: needs jit-cache too
+    ({"flashinfer": "0.7.2.post1", "cubin": "0.7.2.post1", "jit": "0.7.2.post1+cu130", "cuda": "13.0"}, True),
+    ({"flashinfer": "0.7.2.post1", "cubin": "0.6.0", "cuda": "12.8"}, False),         # another FlashInfer's kernels
+])
+def test_kernel_check_matches_what_vllm_wants(tmp_path, kw, ok):
+    from code_on import envbuild
+    site = _site(tmp_path / "site", **kw)
+    r = subprocess.run([sys.executable, "-S", "-c", envbuild.KCHECK], env={"PYTHONPATH": str(site), "PATH": "/usr/bin:/bin"},
+                       capture_output=True, text=True)
+    assert (r.returncode == 0) == ok, r.stderr
+
+
+def _fake_uv_with_kernels(bindir: Path):
+    """A uv whose envs have a python that fails KCHECK until FlashInfer's installer has run. Its vllm fails
+    like vLLM's CLI does on a CPU-only node, so the install must not depend on it."""
+    bindir.mkdir(parents=True)
+    py = ('#!/bin/sh\nd=$(dirname "$0")\n'
+          'case "$*" in *flashinfer-cubin*) [ -e "$d/../kernels" ]; exit $?;; '
+          '*install-cubin-wheel*) echo download-kernels; exit 0;; esac\n'
+          'if [ "$1 $2" = "-m flashinfer" ]; then\n'
+          '  echo "flashinfer $3 PATH0=${PATH%%:*} check=$FLASHINFER_DISABLE_VERSION_CHECK" >> "$d/../calls"\n'
+          '  [ -n "$FAKE_OLD_VLLM" ] && { echo "Error: No such command \'$3\'." >&2; exit 2; }\n'
+          '  [ -n "$FAKE_KERNELS_FAIL" ] && exit 1\n  touch "$d/../kernels"; exit 0\nfi\n'
+          '[ -z "$FAKE_BROKEN" ] && echo vllm fake\n')
+    vllm = ('#!/bin/sh\n'
+            '[ -n "$FAKE_OLD_VLLM" ] && { echo "vllm: error: argument subparser: invalid choice: \'download-kernels\' '
+            '(choose from chat, serve)" >&2; exit 2; }\n'
+            'echo "RuntimeError: Failed to infer device type" >&2; exit 1\n')
+    (bindir / "py.tmpl").write_text(py)
+    (bindir / "vllm.tmpl").write_text(vllm)
+    uv = bindir / "uv"
+    uv.write_text('#!/bin/bash\nhere=$(dirname "$0")\n'
+                  'if [ "$1" = venv ]; then d="${@: -1}/bin"; mkdir -p "$d"; cp "$here/py.tmpl" "$d/python"; chmod +x "$d/python"; fi\n'
+                  'if [ "$1" = pip ]; then d=$(dirname "$4"); cp "$here/vllm.tmpl" "$d/vllm"; chmod +x "$d/vllm"; fi\n')
+    uv.chmod(0o755)
+
+
+def _install_k(tmp_path, env=None, kernels=True, upgrade=False):
+    from code_on import envbuild
+    if not (tmp_path / "bin/uv").exists():
+        _fake_uv_with_kernels(tmp_path / "bin")
+    (tmp_path / "ceph").mkdir(exist_ok=True)
+    s = envbuild.script(str(tmp_path / "ceph"), "~/python_envs", upgrade=upgrade, kernels=kernels)
+    s = s.replace("curl -LsSf", "false && curl")
+    base = {"PATH": f"{tmp_path}/bin:/usr/bin:/bin", "HOME": str(tmp_path), **(env or {})}
+    return subprocess.run(["bash", "-c", s], env=base, capture_output=True, text=True, timeout=30)
+
+
+def test_new_env_gets_the_kernels_before_it_becomes_current(tmp_path):
+    r = _install_k(tmp_path)
+    assert r.returncode == 0, r.stderr
+    env = tmp_path / "ceph" / os.readlink(tmp_path / "ceph/code-on-vllm")
+    assert "kernels: installed" in r.stdout and (env / "kernels").exists()
+    assert r.stdout.index("kernels: installed") < r.stdout.index("vllm ready:")
+    call = (env / "calls").read_text()
+    assert f"PATH0={tmp_path}/bin" in call and "check=1" in call  # code-on's uv first, so its cache is used
+    assert "flashinfer download-kernels" in call                  # FlashInfer's own installer, not the vllm CLI
+
+
+def test_existing_env_without_kernels_gets_them_added_in_place(tmp_path):
+    assert _install_k(tmp_path, kernels=False).returncode == 0
+    link = tmp_path / "ceph/code-on-vllm"
+    first = os.readlink(link)
+    assert not (tmp_path / "ceph" / first / "kernels").exists()
+    r = _install_k(tmp_path)
+    assert r.returncode == 0 and "building" not in r.stdout and "already installed" in r.stdout, r.stdout + r.stderr
+    assert "kernels: installed" in r.stdout and os.readlink(link) == first and (tmp_path / "ceph" / first / "kernels").exists()
+    r = _install_k(tmp_path)  # a third time: nothing at all
+    assert "adding FlashInfer" not in r.stdout and (tmp_path / "ceph" / first / "calls").read_text().count("flashinfer") == 1
+
+
+def test_kernel_download_failure_doesnt_fail_the_install(tmp_path):
+    r = _install_k(tmp_path, {"FAKE_KERNELS_FAIL": "1"})
+    assert r.returncode == 0 and "couldn't add the precompiled kernels" in r.stdout and "vllm ready:" in r.stdout
+
+
+def test_vllm_too_old_for_download_kernels_says_so(tmp_path):
+    r = _install_k(tmp_path, {"FAKE_OLD_VLLM": "1"})
+    assert r.returncode == 0 and "vllm ready:" in r.stdout, r.stdout + r.stderr
+    assert "too old to install the precompiled kernels" in r.stdout and "--upgrade" in r.stdout
+    assert "couldn't add the precompiled kernels" not in r.stdout
+
+
+def test_no_kernels_skips_the_download(tmp_path):
+    r = _install_k(tmp_path, kernels=False)
+    assert r.returncode == 0 and "adding FlashInfer" not in r.stdout
+    assert not list((tmp_path / "ceph").glob("code-on-vllm-*/calls"))
+
+
+def test_quick_check_reports_kernels(tmp_path):
+    from code_on import envbuild
+    assert _install_k(tmp_path, kernels=False).returncode == 0
+    roots = [str(tmp_path / "nothing"), str(tmp_path / "ceph")]
+    out = subprocess.run(["bash", "-c", envbuild.quick_check(roots)], capture_output=True, text=True).stdout.split()
+    assert out == [str(tmp_path / "ceph/code-on-vllm/bin/vllm"), "kernels-missing"]
+    assert _install_k(tmp_path).returncode == 0
+    out = subprocess.run(["bash", "-c", envbuild.quick_check(roots)], capture_output=True, text=True).stdout.split()
+    assert out[1] == "kernels-ok"
+    assert subprocess.run(["bash", "-c", envbuild.quick_check([str(tmp_path / "x")])],
+                          capture_output=True, text=True).stdout == ""
+
+
+# ---------- loading stages shown while the engine starts ----------
+def test_loading_stage_from_vllm_log():
+    sys.path.insert(0, str(ROOT / "code_on"))
+    sys.path.insert(0, str(ROOT / "code_on" / "remote"))
+    import watchdog
+    log = ("INFO non-default args: {...}\n"
+           "Loading safetensors checkpoint shards:   6% Completed | 1/18 [00:00<00:09]\r"
+           "Loading safetensors checkpoint shards:  11% Completed | 2/18 [00:01<00:08]")
+    assert watchdog.stage_from_log(log) == "loading weights 2/18"
+    log += "\nINFO Loading weights took 7.58 seconds\nINFO [backbone] Starting torch.compile\n"
+    assert watchdog.stage_from_log(log).startswith("compiling the model")
+    log += "2026 - INFO - flashinfer.jit: Building JIT module sampling; this can take several minutes\n"
+    assert "FlashInfer" in watchdog.stage_from_log(log) and "engine install" in watchdog.stage_from_log(log)
+    log += "Capturing CUDA graphs (PIECEWISE):  25%|██▌       | 1/4 [00:17<00:51, 17.32s/it]"
+    assert watchdog.stage_from_log(log) == "capturing CUDA graphs 1/4"
+    log += "\nINFO Starting vLLM server on http://127.0.0.1:1234\n"
+    assert watchdog.stage_from_log(log) == "starting the API server"
+    assert watchdog.stage_from_log("") is None and watchdog.stage_from_log("some other output\n") is None
+
+
+def test_fit_says_when_the_model_context_window_is_the_limit():
+    from code_on import fit
+    p = fit.plan(4_000_000, 1000, 80 * 2**30, 80 * 2**30, mem_fraction=0.9, max_context=65536,
+                 min_context=16384, model_max=2048)
+    assert not p["fits"] and "context window is 2k" in p["reason"] and "min_context" in p["reason"]
+
+
+# ---------- following SLURM jobs ----------
+def test_squeue_line_parses_and_reasons_read_plainly():
+    from code_on import slurmjobs as sj
+    j = sj.parse("PENDING|ReqNodeNotAvail, UnavailableNodes:enc1-node[1-13]|N/A|0:00||cpu")
+    assert j["state"] == "PENDING" and j["start"] == "" and j["partition"] == "cpu"
+    assert "unavailable right now" in sj.explain(j["reason"], j["partition"])
+    assert "the cpu partition" in sj.explain(j["reason"], "cpu")
+    assert "the cpu and cpu_backfill partitions are" in sj.explain(j["reason"], "cpu,cpu_backfill")
+    assert "ahead of it" in sj.explain("Priority")
+    assert "next in line" in sj.explain("Resources")
+    assert "per-user" in sj.explain("QOSMaxJobsPerUserLimit")
+    assert "never start" in sj.explain("PartitionTimeLimit")
+    assert sj.explain("SomethingNew") == "waiting"
+    assert sj.parse("") == {}
+    assert sj.nice_time("2099-01-02T03:04:05") == "on 2099-01-02 at 03:04"
+    assert sj.summary({}) == "finished"
+    assert "running on n1" == sj.summary(sj.parse("RUNNING|None|N/A|1:00|n1|cpu"))
+
+
+def test_log_lines_skip_package_lists_and_progress_redraws():
+    from code_on import slurmjobs as sj
+    text = "building: /x\nResolved 3 packages\n + torch==2.9\n + vllm==0.28\n\n10%\r50%\r100%\nchecking the new env"
+    assert sj.log_lines(text) == ["building: /x", "Resolved 3 packages", "100%", "checking the new env"]
+
+
+def test_follow_reports_each_phase_once(monkeypatch):
+    from types import SimpleNamespace
+    from rich.console import Console
+    from code_on import slurmjobs as sj, ui
+    monkeypatch.setattr(sj.time, "sleep", lambda s: None)
+    sep = "@@code-on@@"
+    polls = iter([
+        ("PENDING|Priority|N/A|0:00||cpu", ""),
+        ("PENDING|Priority|N/A|0:00||cpu", ""),
+        ("PENDING|ReqNodeNotAvail, UnavailableNodes:n[1-3]|2099-01-01T12:00:00|0:00||cpu", ""),
+        ("RUNNING|None|N/A|0:10|n2|cpu", "building: /env\n + torch==2.9\nhalf"),
+        ("RUNNING|None|N/A|0:20|n2|cpu", "halfline done\nvllm ready: /env/bin/vllm\n"),
+        ("", ""),
+    ])
+    seen_cmds = []
+
+    def run(cmd, timeout=None):
+        seen_cmds.append(cmd)
+        q, log = next(polls)
+        return SimpleNamespace(stdout=f"{q}\n{sep}\n{log}", stderr="", returncode=0)
+
+    con = Console(record=True, width=300)
+    monkeypatch.setattr(ui, "console", con)
+    last = sj.follow(SimpleNamespace(run=run), "42", "Install", "/run/install.out", console=con)
+    out = con.export_text()
+    assert out.count("waiting in the queue: other jobs are ahead") == 1          # repeated polls don't repeat it
+    assert "the nodes in the cpu partition are unavailable right now" in out and "on 2099-01-01 at 12:00" in out
+    assert "Install job 42 started on n2" in out
+    assert "building: /env" in out and "torch==" not in out
+    assert "halfline done" in out and "vllm ready" in out                       # a half line waits to be complete
+    assert last["state"] == "RUNNING"
+    assert "tail -n +3 " in seen_cmds[4]                                       # resumes at the half line
+
+
+def test_queued_session_says_why_in_plain_words():
+    from code_on import cli
+    text = cli.describe({"state": "queued", "detail": "Resources", "job": "7", "partition": "gpu",
+                         "start": "2099-01-01T09:30:00"})
+    assert "next in line" in text and "on 2099-01-01 at 09:30" in text and "job 7" in text
+
+
+def test_cpu_jobs_use_every_cpu_partition_the_cluster_has():
+    from types import SimpleNamespace
+    from code_on import slurmjobs as sj
+    tr = lambda out: SimpleNamespace(run=lambda cmd, timeout=None: SimpleNamespace(stdout=out, stderr="", returncode=0))
+    assert sj.cpu_partitions(tr("cpu*\ngpu\ncpu_backfill\n"), ["cpu", "cpu_backfill"]) == "cpu,cpu_backfill"
+    assert sj.cpu_partitions(tr("cpu*\ngpu\n"), ["cpu", "cpu_backfill"]) == "cpu"          # missing one dropped
+    assert sj.cpu_partitions(tr(""), ["cpu", "cpu_backfill"]) == "cpu,cpu_backfill"          # no sinfo: as is
+    assert sj.cpu_partitions(tr("batch*\n"), ["cpu"]) == "cpu"                              # never empty
+
+
+def test_cpu_partitions_setting_is_checked():
+    from code_on import config
+    config.write_shipped_profile("hpc")
+    hpc = config.load_profile("hpc")
+    assert hpc["slurm"]["cpu_partitions"] == ["cpu", "cpu_backfill"] and not config.validate(hpc)
+    hpc.data["slurm"]["cpu_partitions"] = "cpu,cpu_backfill"
+    assert any("cpu_partitions" in e for e in config.validate(hpc))

@@ -44,8 +44,12 @@ def plan(weights: int, kv_per_token: int, total: int, free: int, *, mem_fraction
         ctx = int(room // (kv_per_token * agents)) if room > 0 else 0
     ctx = min(ctx, cap)
     ctx -= ctx % 256
+    if model_max and model_max < min_context:
+        return {"fits": False, "context": max(ctx, 0), "gpu_util": 0.0,
+                "reason": f"its context window is {model_max // 1024 or model_max}{'k' if model_max >= 1024 else ''} "
+                          f"tokens, below the profile's min_context ({min_context // 1024}k)"}
     if ctx < min_context:
-        need = weights + overhead_bytes(weights) + agents * min_context * max(kv_per_token, 0)
+        need =weights + overhead_bytes(weights) + agents * min_context * max(kv_per_token, 0)
         who = f" for each of {agents} agents" if agents > 1 else ""
         return {"fits": False, "context": max(ctx, 0), "gpu_util": 0.0,
                 "reason": f"needs {need / GIB:.1f} GiB for {min_context // 1024}k context{who}, "

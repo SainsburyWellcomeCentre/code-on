@@ -137,6 +137,20 @@ All through code-on itself (gateway, watchdog, harness adapters), on the worksta
 
 SSH paths were tested against a user-level `sshd` on 127.0.0.1 (key auth): `direct`, `proxyjump` and `proxycommand` chains, tunnels through the ControlMaster, a dropped connection in `prompt` mode (requests get a clear "run `code-on auth`" error, then recover), and the SLURM target with a fake `sbatch`/`squeue`/`scancel` (queued → running → switch within the job → `scancel`).
 
+## Startup time, precompiled kernels and `pull` (2026-11-12)
+
+On the workstation, vLLM 0.33, FlashInfer 0.7.2 (CUDA 13.0 PyTorch).
+
+| Check | Result |
+|---|---|
+| First real session, a 27B model, env without FlashInfer's precompiled kernels | Ready after about 3 min: weights 11 s, torch.compile 18 s, then about 90 s with FlashInfer compiling kernels at startup and capturing CUDA graphs. The status said only "loading" throughout |
+| `code-on engine install workstation` on that env | Added `flashinfer-cubin` and `flashinfer-jit-cache` (cu130) at FlashInfer's version, in place; `import vllm` still passes; `doctor` shows the kernels |
+| `code-on pull` of `Qwen/Qwen3-0.6B` into a scratch folder | 1.5 GB in 8 files with the engine env's real `hf`; the scan finds it and it fits |
+| `Qwen3-0.6B` at ≤ 0.2 GPU memory, fresh private HOME, first start | Ready in 103 s, no FlashInfer JIT. 66 s of it was CUDA graph capture compiling Triton/inductor kernels into HOME's caches |
+| The same, second start | Ready in 21 s |
+| Loading stages in `code-on status` | starting vLLM → setting up the engine → weights loaded → compiling → warming up → capturing CUDA graphs n/m → tuning kernels → ready |
+| `pull` of a toy model whose context window is 2k | Refused before download (context window below `min_context`); `--force` downloads it |
+
 ## Not tested yet
 
 - Anything on the real HPC: `ControlMaster` through ProxyJump at SWC, `credentials` mode against real password prompts, job submission, node access, `engine install` there.

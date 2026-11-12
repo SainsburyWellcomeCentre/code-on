@@ -59,6 +59,44 @@ def gpu_info():
         return None
 
 
+# What a loading engine is doing, from its log (vLLM's wording). Checked against the last lines; the
+# latest stage found wins. Each entry: (substring, label). A label may use {n} for "done/total".
+STAGES = [
+    ("non-default args", "starting vLLM"),
+    ("Initializing a V1 LLM engine", "setting up the engine"),
+    ("Loading safetensors checkpoint shards", "loading weights{n}"),
+    ("Loading weights took", "weights loaded"),
+    ("Starting torch.compile", "compiling the model (torch.compile, cached after the first start)"),
+    ("Compiling a graph", "compiling the model (torch.compile, cached after the first start)"),
+    ("profiling/warmup run", "warming up"),
+    ("flashinfer.jit: Building JIT module",
+     "compiling FlashInfer kernels (slow; `code-on engine install` adds precompiled ones)"),
+    ("Capturing CUDA graphs", "capturing CUDA graphs{n}"),
+    ("GPU KV cache size", "allocating the KV cache"),
+    ("Autotuning process starts", "tuning kernels"),
+    ("init engine", "starting the API server"),
+    ("Starting vLLM server", "starting the API server"),
+]
+
+
+def stage_from_log(text):
+    """The latest loading stage in an engine log excerpt, or None."""
+    lines = text.replace("\r", "\n").splitlines()
+    for line in reversed(lines):
+        for key, label in reversed(STAGES):
+            if key in line:
+                n = ""
+                if "{n}" in label:
+                    tail = line.split(key, 1)[1]
+                    for part in reversed(tail.split("|")):
+                        part = part.strip().split(" ")[0]
+                        if "/" in part and part.replace("/", "").isdigit():
+                            n = " " + part
+                            break
+                return label.replace("{n}", n)
+    return None
+
+
 class Watchdog:
     def __init__(self, spec_path):
         with open(spec_path) as f:
@@ -90,6 +128,15 @@ class Watchdog:
     def log(self, msg):
         with open(self.log_path, "a") as f:
             f.write("[code-on %s] %s\n" % (time.strftime("%H:%M:%S"), msg))
+
+    def log_end(self, size=65536):
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - size))
+                return f.read().decode(errors="replace")
+        except OSError:
+            return ""
 
     def tail(self, n=25):
         try:
@@ -146,7 +193,7 @@ class Watchdog:
         self.last_activity = now()
         self.write(state="loading", model=model["name"], served_name=model["served_name"], port=self.port,
                    bind=bind, context=ctx, gpu_util=util, engine_pid=self.proc.pid, error=None,
-                   engine_started=now())
+                   engine_started=now(), detail="starting the engine")
 
     def stop_engine(self):
         if not self.proc or self.proc.poll() is not None:
@@ -221,7 +268,7 @@ class Watchdog:
             if cmd.get("engine"):
                 self.spec["engine"] = cmd["engine"]
             self.spec["model"] = cmd["model"]
-            self.write(state="starting", model=cmd["model"]["name"])
+            self.write(state="starting", model=cmd["model"]["name"], detail=None)
             try:
                 self.start_engine(cmd["model"], self.spec["engine"])
             except Exception as e:
@@ -270,7 +317,11 @@ class Watchdog:
                 if self.check_health():
                     self.ready = True
                     self.last_activity = now()
-                    self.write(state="ready", ready_at=now())
+                    self.write(state="ready", ready_at=now(), detail=None)
+                else:
+                    st = stage_from_log(self.log_end())
+                    if st and st != self.state.get("detail"):
+                        self.write(detail=st)
                 continue
             if idle_limit and now() >= next_idle:
                 next_idle = now() + IDLE_POLL

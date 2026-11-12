@@ -4,6 +4,7 @@ from __future__ import annotations
 import shlex
 import time
 
+from .. import slurmjobs
 from . import REMOTE, Target, TargetError
 
 
@@ -38,13 +39,14 @@ class Slurm(Target):
 
     def status(self, session: str, info: dict) -> dict:
         job = info.get("job")
-        q = self.tr.run(f"squeue -h -j {shlex.quote(str(job))} -o '%T|%N|%r' 2>/dev/null", timeout=30)
-        line = q.stdout.strip().splitlines()[0] if q.stdout.strip() else ""
+        q = self.tr.run(slurmjobs.query(str(job)), timeout=30)
+        j = slurmjobs.parse(q.stdout.strip().splitlines()[0] if q.stdout.strip() else "")
         st = self.read_state(session) or {}
-        if line:
-            jstate, node, reason = (line.split("|") + ["", "", ""])[:3]
+        if j:
+            jstate, node = j["state"], j["node"]
             if jstate in ("PENDING", "CONFIGURING"):
-                return {"state": "queued", "detail": reason, "job": job}
+                return {"state": "queued", "detail": j["reason"], "start": j["start"],
+                        "partition": j["partition"] or info.get("partition", ""), "job": job}
             if not st:
                 return {"state": "starting", "host": node, "job": job, "detail": f"running on {node}"}
             return {**st, "job": job, "node": node}

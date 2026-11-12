@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fake sinfo: -h -o %P lists the partitions (the default one marked with *).
+printf 'cpu*\ngpu\n'
