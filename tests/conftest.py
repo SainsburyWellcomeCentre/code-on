@@ -38,7 +38,10 @@ class CodeOn:
 
     def __init__(self, home: Path, port: int, extra_env: dict | None = None):
         self.home, self.port = home, port
-        self.env = {**os.environ, "CODE_ON_HOME": str(home), "CODE_ON_PORT": str(port),
+        # A private HOME too, so "~/python_envs" and friends never reach the real home folder.
+        user_home = home.parent / "user-home"
+        user_home.mkdir(parents=True, exist_ok=True)
+        self.env = {**os.environ, "HOME": str(user_home), "CODE_ON_HOME": str(home), "CODE_ON_PORT": str(port),
                     "CODE_ON_WATCHDOG_POLL": "0.3", "COLUMNS": "120", **(extra_env or {})}
         for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"):
             self.env.pop(k, None)
@@ -91,6 +94,29 @@ def fake_engine_command(log: Path | None = None, delay: float = 0.5) -> str:
     if log:
         cmd += ["--log", str(log)]
     return json.dumps(cmd)
+
+
+# Folders in the real home that code-on could write to. Tests must leave them exactly as they were.
+REAL_HOME_GUARDED = ["python_envs", ".local/bin", ".local/share/uv/tools", ".code-on"]
+
+
+def _listing() -> dict:
+    home = Path(os.path.expanduser("~"))
+    out = {}
+    for rel in REAL_HOME_GUARDED:
+        d = home / rel
+        out[rel] = sorted(p.name for p in d.iterdir()) if d.is_dir() else None
+    return out
+
+
+@pytest.fixture(scope="session", autouse=True)
+def real_home_untouched():
+    """Fail the run if any test added or removed something in the real home's code-on-relevant folders."""
+    before = _listing()
+    yield
+    after = _listing()
+    changed = {k: (before[k], after[k]) for k in before if before[k] != after[k]}
+    assert not changed, f"tests changed the real home folder: {changed}"
 
 
 @pytest.fixture

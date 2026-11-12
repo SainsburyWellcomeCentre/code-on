@@ -1,8 +1,10 @@
-"""Real vLLM on the workstation GPU, within the dev budget (PLAN §9): Qwen3-1.7B and
+"""Real vLLM on a local GPU, within the dev budget (PLAN §9): Qwen3-1.7B and
 Qwen2.5-1.5B, at most 0.14 of GPU memory, 4 cores, niced, stopped at the end.
 
-Opt-in:  pytest -m gpu
+Opt-in:  CODE_ON_TEST_MODELS=/path/to/models pytest -m gpu
+The folder must hold Qwen3-1.7B and Qwen2.5-1.5B-Instruct. It's machine-specific, so it never goes in the repo.
 """
+import os
 import shutil
 from pathlib import Path
 
@@ -10,13 +12,13 @@ import httpx
 import pytest
 
 pytestmark = pytest.mark.gpu
-MODELS = Path("/mnt/ssd01/ai/models")
+MODELS = Path(os.environ.get("CODE_ON_TEST_MODELS", "/nonexistent"))
 
 
 @pytest.fixture
 def gpu_profile(code_on):
     if not shutil.which("vllm") or not (MODELS / "Qwen3-1.7B").exists():
-        pytest.skip("needs vllm on PATH and the small test models")
+        pytest.skip("needs vllm on PATH and CODE_ON_TEST_MODELS pointing at the small test models")
     code_on("setup", "--defaults")
     code_on.write_profile("gpu", f'''
 type = "local"

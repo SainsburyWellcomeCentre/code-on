@@ -47,6 +47,7 @@ ssh_config = "{cfg}"
 model_dir = "{models_dir}"
 run_dir = "{tmp_path}/remote-run"
 env_root = "{tmp_path}/envs"
+env_fallback = "{tmp_path}/fallback-envs"  # the sshd logs in as you: never default to the real ~/python_envs
 [engine]
 name = "custom"
 command = {fake_engine_command(tmp_path / "engine.jsonl")}
@@ -161,3 +162,58 @@ def test_doctor_over_ssh(code_on, models_dir, tmp_path, ssh_setup):
     r = code_on("doctor", "box", check=False)
     assert "login" in r.stdout and "fakejump → fakeremote" in r.stdout
     assert "2 found" in r.stdout
+
+
+def test_route_auto_skips_the_gateway_when_host_answers(code_on, models_dir, tmp_path, ssh_setup):
+    """On the office network or VPN the workstation answers directly, so the gateway isn't used."""
+    text = profile(models_dir, tmp_path, ssh_setup, jumps='["fakejump"]', chain="proxyjump")
+    code_on.write_profile("box", text.replace('chain = "proxyjump"', 'chain = "proxyjump"\nroute = "auto"'))
+    r = code_on("doctor", "box", check=False)
+    assert "fakejump" not in r.stdout.split("login", 1)[1].splitlines()[0]
+    assert "fakeremote (route = auto)" in r.stdout
+
+
+def test_uninstall_cleans_an_ssh_target(code_on, models_dir, tmp_path, ssh_setup):
+    envs = tmp_path / "envs"
+    (envs / "code-on-vllm-20261112-0000" / "bin").mkdir(parents=True)
+    (envs / "code-on-vllm").symlink_to("code-on-vllm-20261112-0000")
+    (envs / "someone-elses-env").mkdir()
+    code_on.write_profile("box", profile(models_dir, tmp_path, ssh_setup, jumps='["fakejump"]', chain="proxyjump"))
+    code_on("up", "box", "-m", "qwen3-tiny")
+    r = code_on("uninstall", "--target", "box", "--keep-program", "-y")
+    assert "box:" in r.stdout and "removed" in r.stdout, r.stdout + r.stderr
+    assert not (envs / "code-on-vllm").exists() and (envs / "someone-elses-env").is_dir()
+    assert not (tmp_path / "remote-run").exists() and not code_on.home.exists()
+
+
+def test_uninstall_cancels_leftover_code_on_jobs(code_on, models_dir, tmp_path, ssh_setup):
+    state = FAKE_SLURM / "state"
+    shutil.rmtree(state, ignore_errors=True)
+    state.mkdir(parents=True)
+    extra = f'''
+[target]
+path_prefix = "{FAKE_SLURM}"
+[[slurm.gpu_types]]
+gres = "tiny_gpu"
+vram_gb = 10
+compute_cap = "8.9"
+partitions = ["gpu"]
+'''
+    code_on.write_profile("cluster", profile(models_dir, tmp_path, ssh_setup, kind="slurm",
+                                             jumps='["fakejump"]', chain="proxyjump", extra=extra))
+    job = tmp_path / "orphan.sbatch"
+    job.write_text("#!/bin/bash\n#SBATCH --job-name=code-on-orphan\nsleep 60\n")
+    other = tmp_path / "mine.sbatch"
+    other.write_text("#!/bin/bash\n#SBATCH --job-name=my-analysis\nsleep 60\n")
+    orphan = subprocess.run([str(FAKE_SLURM / "sbatch"), str(job)], capture_output=True, text=True).stdout.strip()
+    mine = subprocess.run([str(FAKE_SLURM / "sbatch"), str(other)], capture_output=True, text=True).stdout.strip()
+    try:
+        r = code_on("uninstall", "--target", "cluster", "--keep-program", "--dry-run")
+        assert f"would cancel job {orphan}" in r.stdout and mine not in r.stdout.split("would cancel")[-1]
+        r = code_on("uninstall", "--target", "cluster", "--keep-program", "-y")
+        assert f"cancelled job {orphan}" in r.stdout, r.stdout + r.stderr
+        cancelled = (state / "cancelled").read_text().split()
+        assert orphan in cancelled and mine not in cancelled   # the user's own jobs are left alone
+    finally:
+        subprocess.run([str(FAKE_SLURM / "scancel"), mine])
+        shutil.rmtree(state, ignore_errors=True)

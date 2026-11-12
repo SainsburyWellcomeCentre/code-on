@@ -19,9 +19,28 @@ Never ask for the HPC username or password, and never read credential files. cod
 
 Run without code-on, `claude` and `opencode` must start in their default configuration. Neither code-on nor agent testing may write to the harnesses' own config or state (`~/.claude/`, `~/.claude.json`, `~/.config/opencode/`, `~/.opencode/`, `~/.local/share/opencode/`), put harness config files into a project, or add harness variables to shell rc files. Set everything per process, pointing at code-on-owned or scratch folders. See PLAN standing rule 10.
 
+## No machine details in the repo
+
+Never write anything that identifies the user's machines into docs, code, comments, tests or commit messages: hostnames, IP addresses, GPU model or memory size, disk or mount paths, home-folder paths, OS or driver versions, or what's installed where. Say "the workstation" or "a local GPU", and use placeholders (`<host>`). Tests that need a machine-specific path read it from an environment variable (`CODE_ON_TEST_MODELS`). Shared SWC HPC facts (bastion, `hpc-gw2`, partitions, GPU types) are fine. `test_no_machine_details_in_repo` checks the common cases, but the rule covers more than it catches. See PLAN standing rule 11.
+
 ## Where things are installed
 
-code-on, `claude` and `opencode` are installed only on the client, the machine the user types on. The GPU host gets the engine env from `code-on engine install` (run from the client) and three stdlib files copied to `run_dir`. Don't suggest installing code-on on the HPC. On SWC, uv comes from `module load uv` (`target.uv_module`). See README "Install".
+code-on, `claude` and `opencode` are installed only on the client, the machine the user types on. The GPU host gets the engine env from `code-on engine install` (run from the client) and three stdlib files copied to `run_dir`. There is one engine env, `code-on-vllm`, for every GPU type (no `--gpu-type`): a link to a dated build that only moves after an `import vllm` check. Each user has their own env: in `env_root` (`/ceph/python_envs/<username>` on hpc, the fast partition) if that folder exists, else `env_fallback` (`~/python_envs`); never `~/.local`. `engine install` does nothing when a working env is already there. A profile may instead set `engine.vllm` to a vLLM the user installed (e.g. `~/.local/bin/vllm`); then nothing is built, and uninstall must never remove it. Don't reintroduce sharing envs between users, or a shared uv-tool fallback, unless the user asks. Don't suggest installing code-on on the HPC. On SWC, uv comes from `module load uv` (`target.uv_module`). See README "Install".
+
+## Logins, GPUs and freeing resources
+
+- Passwords belong to accounts, not profiles: `credentials.toml` has `[swc]` (bastion and `hpc-gw2`) and `[workstation]`; profiles pick them with `access.account` and `access.jump_account`. code-on must stop with a clear message rather than guess which password a prompt wants, and must never retry a rejected password.
+- `access.route` (`auto`/`jump`/`direct`) decides whether the gateway is used; `auto` only does a TCP connect, never a login.
+- Never ask the user to pick a GPU type: the picker chooses the lowest `tier` that fits the model and `session.agents`.
+- On hpc, jobs are capped at 3 days (`limits.max_walltime`), and code-on frees the GPU when the last harness session ends (`session.stop_on_exit`) or after `idle_timeout_min`. Don't weaken these defaults without the user asking.
+
+## Tests must not touch the real home
+
+Tests run the CLI with a private `HOME`, and `tests/conftest.py` fails the run if the real `~/python_envs`, `~/.local/bin`, `~/.local/share/uv/tools` or `~/.code-on` changed. Profiles in SSH tests must set every path explicitly (the test sshd logs in as the real user). Never weaken that guard to make a test pass.
+
+## Uninstall must stay complete and exact
+
+`code-on uninstall` (`code_on/uninstall.py`) removes exactly what code-on creates, by name, and nothing else. On the client: config, state and data folders, the credentials file, SSH sockets, and the uv tool. On targets: `code-on-vllm*` and `.code-on-uv` in env_root/env_fallback, `run_dir`, and the user's `code-on-*` SLURM jobs. Whenever you add a new file, folder or job name that code-on creates, update the uninstall plan, its tests and the README "Uninstall" section in the same change. Never make it delete by pattern outside those names, and never touch the user's other envs, env_root itself, model folders or the harnesses' own config.
 
 ## Resume point
 

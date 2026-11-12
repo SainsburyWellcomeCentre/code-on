@@ -2,7 +2,7 @@
 
 Throwaway Phase 0 harness tests (PLAN §9). Results are in `docs/compat-matrix.md`. Codex was dropped from code-on on 2026-11-11, so only Claude Code and opencode are covered.
 
-- `serve.sh [vllm args]`: serves `Qwen3-4B` from `/mnt/ssd01/ai/models` on `127.0.0.1:8011` (0.20 GPU util, 4 cores, `nice`d). Run it with `--max-model-len 32768`.
+- `serve.sh [vllm args]`: serves `Qwen3-4B` from `$CODE_ON_TEST_MODELS` on `127.0.0.1:8011` (0.20 GPU util, 4 cores, `nice`d). Run it with `--max-model-len 32768`.
   Needs an API key file: `head -c 24 /dev/urandom | base64 | tr -d '/+=' > apikey; chmod 600 apikey`
   (or set `CODE_ON_TEST_KEY_FILE`). The key file is git-ignored and must never be committed.
 - `run.sh <claude|opencode> <label>`: one run on a fresh copy of `toy/`. It appends pass/fail, wall time and vLLM token and cache deltas to `runs/results.txt`.

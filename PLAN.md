@@ -1,6 +1,6 @@
 # code-on — Implementation Plan
 
-> Status: v1 built and tested locally (2026-11-11). Revision 5.
+> Status: v1 built and tested locally (2026-11-11), logins/engine/fair-use reworked 2026-11-12. Revision 6.
 > Goal: use familiar coding-agent harnesses (Claude Code, opencode, ollama CLI) from any machine, with the LLM running on a GPU host you choose through a profile. The defaults are the SWC UCL HPC and your workstation. It should feel like using Claude Code / opencode normally.
 
 ## Standing rules
@@ -16,48 +16,45 @@
 9. **Ask before every HPC command (non-negotiable, set 2026-11-11).** Before any command touching the bastion, `hpc-gw2`, compute nodes, SLURM or `/ceph`, the agent explains what it does, why, what it changes and how many logins it costs, shows the exact command with `$U`, and waits for an explicit yes. Earlier approvals, this plan and auto mode don't count. Prefer the user running it as `! <command>`. Also in `CLAUDE.md`.
 10. **Plain `claude` and `opencode` stay untouched (set 2026-11-11).** Run without code-on, they must start exactly as they would if code-on weren't installed. code-on never writes to the harnesses' own config or state (`~/.claude/`, `~/.claude.json`, `~/.config/opencode/`, `~/.opencode/`, `~/.local/share/opencode/`), never puts an `opencode.json`, `.claude/` or `CLAUDE.md` into a project, and never adds harness variables (`ANTHROPIC_BASE_URL`, `OPENCODE_CONFIG` and the like) to shell rc files. Everything is set per session in the environment of the process code-on `exec`s, pointing at code-on-owned folders (§3.7). `code-on env` only prints `export` lines for the current shell. Tests check this (§9). Also in `CLAUDE.md`.
 
+11. **No details that identify the user's machines in the repo (set 2026-11-12).** Docs, code comments, tests, fixtures and commit messages must not contain a machine's hostname, IP address, GPU model or memory size, disk layout or mount paths, home-folder paths, OS or driver versions, or which software is installed where. Use generic wording ("the workstation", "a local GPU") and placeholders (`<host>`, `$CODE_ON_TEST_MODELS`). Tests that need machine-specific paths take them from environment variables. Shared HPC facts that every SWC user can see (the bastion, `hpc-gw2`, partitions, GPU types from `sinfo`) are fine. A test (`test_no_machine_details_in_repo`) checks for private addresses, `/mnt/` and `/home/` paths and this machine's hostname. Also in `CLAUDE.md`.
+
 ## Start here next session
 
-Last updated 2026-11-11. **code-on v1 is built** (`code_on/`, README) and tested locally: 44 tests without a GPU (fake engine, fake SLURM, user-level `sshd`, real `claude`/`opencode` with a no-footprint check) plus an opt-in GPU test (`pytest -m gpu`, Qwen3-1.7B within §9 budgets). Results are in `docs/compat-matrix.md`. Nothing has touched the HPC.
+Last updated 2026-11-12. **code-on v1 is built** (`code_on/`, README) and tested locally: 81 tests without a GPU (fake engine, fake SLURM, user-level `sshd`, real `claude`/`opencode` with a no-footprint check) plus an opt-in GPU test (`pytest -m gpu`, Qwen3-1.7B within §9 budgets). Results are in `docs/compat-matrix.md`. Nothing has touched the HPC.
 
 What v1 covers: setup and profiles, credentials and askpass, SSH transport (`proxyjump`, `proxycommand`, `direct`) with one ControlMaster per profile, model scan (HF folders and HF cache) and picker, fit-checker, watchdog (sizes context on the GPU, idle stop, in-place switch), local/ssh/slurm targets, gateway (hold, switch on request, compat fixes, context-overflow message), Claude Code and opencode adapters, `doctor`, `engine install`.
 
 Not in v1: `forward`/`relay` chains, llama.cpp and ollama engines, walltime resubmission, keeping the old job serving while a new GPU type starts, `bench`, `attach`, `pull`.
 
+Added 2026-11-12 (second pass, simplified at the user's request):
+- **Two accounts, named once.** `credentials.toml` has one section per *account* (`[swc]`, `[workstation]`), not per profile. Profiles name them: `access.account` for the host, `access.jump_account` for the gateway (default: same). `hpc` = swc for both hops. `workstation` = swc then workstation through the gateway, workstation alone when direct. Usernames likewise: `username` and `jump_username`. An old `[hpc]`-style section is still used when the named account is missing. The per-hop `jump_password*` keys of the first pass and `entry_password` are gone.
+- **Stop, don't guess.** Before any login, `credentials` mode checks every account in the chain has a password and otherwise names the missing entry (no login attempted). During login the askpass helper answers only a prompt it can map to one account; a bare `Password:` with two accounts in the chain, an unknown host or a rejected password stops the login with a message saying what to fix. Prompt mode prints the order up front (`2 passwords: ssh.swc.ucl.ac.uk (swc), then <host> (workstation)`).
+- **Gateway or direct, per network.** `access.route = "auto" | "jump" | "direct"`. `auto` (the `workstation` default) goes straight to the host when its SSH port answers (office ethernet or VPN), else through `jump_hosts`. The check is a TCP connect, not a login. `hpc` stays `jump`. `CODE_ON_ROUTE` overrides it for one shell. A profile whose host is this machine is `local` even when it has a gateway.
+- **One engine env, no GPU type.** `engine install` builds a single `code-on-vllm` env (PyPI vLLM/PyTorch wheels cover all current architectures), so `--gpu-type` is gone. Each install is a new dated folder, checked with `import vllm`, then the `code-on-vllm` link moves to it; running engines keep their folder, a broken build never becomes current, and the previous folder stays for rollback.
+- **One env per user, fast partition first (sharing dropped at the user's request).** `engine install` does nothing if a working env is already in `env_root` or `env_fallback` (`--upgrade` rebuilds). Otherwise it builds in `env_root` (`/ceph/python_envs/{username}` on hpc, the fast partition) if that folder exists, and code-on never creates it; else in `env_fallback` (`~/python_envs`, created, with a home-quota warning). Sessions look in the same order. On SLURM the "already there" check is an `ls` on the login node, so it never costs a job.
+- **GPU choice by need.** Each `slurm.gpu_types` entry has a `tier` (1 workstation-class, 2 L40S, 3 A100, 4 H100/H200); the picker takes the lowest tier that fits, then the smallest VRAM. `session.agents` (default 1) reserves a full context per concurrent agent in the fit and raises `--max-num-seqs`.
+- **Fair use on hpc.** `slurm.walltime = "3-00:00:00"` and `limits.max_walltime = "3-00:00:00"`; a longer walltime is refused unless the profile raises the cap.
+- **Freeing the GPU.** The harness now runs as a child of code-on instead of `exec`. When it exits and no other code-on session uses the gateway, code-on stops the model (cancels the job) and the gateway (`session.stop_on_exit`, default true; false restores `exec`). Sessions register in `state/clients/`; if they vanish uncleanly the daemon stops everything after a 60 s grace. The watchdog's idle timeout (30 min) stays as the backstop.
+- **Clean uninstall (2026-11-12).** `code-on uninstall [--target PROFILE|all] [--keep-config] [--keep-program] [--dry-run] [-y]` (`code_on/uninstall.py`). It shows a plan, then stops the model and gateway, cleans each target (`code-on-vllm*`, `.code-on-uv` in env_root/env_fallback, `run_dir`, the user's `code-on-*` SLURM jobs), then removes the client's config/state/data folders, credentials file and SSH sockets, and runs `uv tool uninstall code-on`. Targets go first because logging in needs the credentials; if a target fails, nothing local is removed. It removes exact names only. uv's cache, Python and binary moved into `.code-on-uv/` so code-on's files in a shared folder like `/ceph/python_envs/<user>` are unambiguous. `code-on engine remove [PROFILE]` removes only the engine env.
+- **Existing vLLM via `engine.vllm` (2026-11-12).** Considered and rejected: making a uv tool (`~/.local/bin/vllm`) the fallback. It would share one vLLM between code-on and the user's own use, so upgrades would happen in place under code-on, and uninstall couldn't safely remove it. Kept code-on's own venv, and added: a profile can set `engine.vllm` to an installed vLLM (setup offers one it finds on this machine; `--defaults` never adopts one), `engine install` then only checks the path exists, `doctor` shows it, and the watchdog expands `~/`. Uninstall never touches it.
+- **Tests never touch the real home (2026-11-12).** The CLI under test gets a private `HOME`; SSH-test profiles set `env_fallback` explicitly (the test sshd logs in as the user); a session fixture fails the run if `~/python_envs`, `~/.local/bin`, `~/.local/share/uv/tools` or `~/.code-on` changed.
+- Machine details removed from the docs and tests (rule 11).
+
 Added 2026-11-11: README "Install" now spells out client side (code-on, harness, ssh) vs server side (`engine install` from the client; uv from PATH, `target.uv_module`, or download). `engine install` tries the `uv` module first (tests cover it with a fake `module`).
 
 Next, in order:
 1. The user runs `code-on setup`, then `code-on doctor hpc` (one login, 2 password prompts). This is the Phase 1 done check. Ask before any HPC command (rule 9).
-2. With the user's go-ahead: `code-on engine install hpc --gpu-type <type>` (one CPU job), then a first `code-on hpc claude` with a small model (one GPU job, ≤ 30 min, §9).
+2. With the user's go-ahead: `code-on engine install hpc` (one CPU job, or none if the env is already there), then a first `code-on hpc claude` with a small model (one GPU job, ≤ 30 min, §9). Check the engine's CUDA version (printed by the install check) against the compute nodes' driver.
 3. The user tries the TUI switching flows by hand (`/model`, `/switch`, opencode's model list).
 4. Remaining §8 discovery items, then Phase 5 items above.
 
-### Known environment facts (workstation, checked 2026-10-30)
-- Hostname `sthitapati-ws`, Ubuntu 26.04.1, IP 172.24.162.18, 48 CPUs, 122 GB RAM.
-- NVIDIA RTX PRO 5000 72 GB (Blackwell), 73415 MiB, 1.2 GB in use by the desktop right now (0.7 GB on 2026-10-28). Driver 595.91.07, CUDA 13.2.
-- Tool versions: `vllm` 0.28.0, `uv` 0.12.9, Claude Code 2.1.314, `codex` 0.166.0, `opencode` 1.18.29, OpenSSH 10.2. Also installed: `ollama`, `llama-server`.
-- `ssh.swc.ucl.ac.uk` resolves here to a private address (192.168.238.250), so this machine is on the institute network or VPN. It may not resolve from the Mac off-site.
-- `hpc-gw2` doesn't resolve here. That's fine: with ProxyJump it's resolved by the bastion.
-- `~/.ssh/config` has no hosts. There's one key, `id_ed25519`.
-- `~/python_envs` doesn't exist yet. `/ceph` isn't mounted here, so the workstation can't see HPC paths directly.
-- Tailscale isn't installed.
+### Workstation facts
 
-### Models already on the workstation (checked 2026-10-30)
-
-| Model | Source | Size | Parameters | Quant | Tools | Thinking | Vision |
-|---|---|---|---|---|---|---|---|
-| gpt-oss:120b | ollama | 65 GB | 116.8B | MXFP4 | yes | yes | no |
-| qwen3-coder-next:q4_K_M | ollama | 51 GB | 79.7B | Q4_K_M | yes | no | no |
-| gemma4:31b | ollama | 19 GB | 31.3B | Q4_K_M | yes | yes | yes |
-| qwen3.8:27b | ollama | 17 GB | 27.3B | Q4_K_M | yes | yes | yes |
-| Qwen/Qwen3.8-27B | HF cache, for vLLM | 52 GB on disk | 27B | bfloat16, unquantized | not tested | not tested | yes (`Qwen3_5ForConditionalGeneration`) |
-
-- Every model above is over the §9 development budget. The HF download is complete (18 of 18 shards).
-- Added 2026-10-30 for testing, in `/mnt/ssd01/ai/models`: `Qwen3-1.7B` and `Qwen2.5-1.5B-Instruct`, both within budget.
-- The ollama service runs as user `ollama`, stores models in `/usr/share/ollama/.ollama/models` (145 GB), and has nothing loaded. The shell's `OLLAMA_MODELS=/mnt/ssd01/ai/models/ollama` points at an empty path the service doesn't use, so code-on must ask the ollama server what it has rather than trust that variable.
-- `HF_HOME=/mnt/ssd01/ai/hf-cache`, in the standard HF cache layout, so the model scanner must read `hub/models--org--name/snapshots/<hash>/` as well as plain folders.
-- `vllm` is a wrapper script around `~/serving/vllm/.venv`. It sets its own tuning variables and falls back to `HF_HOME=/mnt/nvme/hf` when the variable is unset.
-- `/mnt/ssd01/ai/{models,gguf,venvs}` are empty, and the disk has 3.4 TB free. `llama.cpp/models` holds only 74 MB of vocab test files, not usable models.
+Deliberately not recorded (standing rule 11). Generic lessons from the first local checks:
+- The model scanner must read the HF cache layout (`hub/models--org--name/snapshots/<hash>/`) as well as plain folders.
+- A system ollama service can keep its models somewhere other than the shell's `OLLAMA_MODELS`, so code-on must ask the ollama server what it has rather than trust that variable.
+- A `vllm` already on PATH may be a wrapper with its own tuning variables. code-on's own env (`engine install`) avoids depending on it.
+- Tests that need real models or a GPU read their paths from environment variables (`CODE_ON_TEST_MODELS`), never from the repo.
 
 ### Known HPC facts (SWC, from `sinfo`)
 - Access chain, confirmed by the user: `ssh username@ssh.swc.ucl.ac.uk` (or `-l username`), then `ssh hpc-gw2` from inside, with a password prompt at each step. **ProxyJump works** (user test, 2026-11-11). Earlier notes said it wasn't allowed; that was wrong.
@@ -87,7 +84,7 @@ GPU nodes, from `sinfo -o "%P %N %G %m %c"`, memory in MB:
 | `h100` | gpu-xd670-30 | 8 | 1020000 | 192 | `gpu_lowp` |
 | `h200` | gpu-sr675-35 | 8 | 1520000 | 288 | `gpu_lowp` |
 
-- None of these is Blackwell, so the HPC env builds differ from the workstation's. The fit-checker should read VRAM from `nvidia-smi` on the allocated node.
+- One engine env covers all of these GPU types (2026-11-12). The fit-checker should read VRAM from `nvidia-smi` on the allocated node.
 
 ---
 
@@ -164,20 +161,27 @@ username = ""                          # asked during setup, stored only locally
 domain = "ad.swc.ucl.ac.uk"            # kept as a setting, unused for SSH unless login_format has it
 login_format = "{username}"            # confirmed by the user
 auth = "prompt"                        # prompt | credentials | key (key login isn't available at SWC)
+account = "swc"                        # credentials.toml entry; the bastion uses the same
 
 [paths]
-env_root = "/ceph/python_envs/{username}"
+env_root = "/ceph/python_envs/{username}"   # fast partition; used if the folder exists
+env_fallback = "~/python_envs"         # otherwise
 model_dir = "/ceph/harris/ai/models"   # default, changeable in setup
 
-[slurm]
-partition = "auto"                     # chosen by the fit-checker
-walltime = "8:00:00"
+[session]
 idle_timeout_min = 30
+stop_on_exit = true
+agents = 1
+
+[slurm]
+partition = "auto"                     # lowest GPU tier that fits
+walltime = "3-00:00:00"
 
 [limits]                               # hard caps enforced before anything starts
 max_gpus = 1
 max_cpus = 8
 max_mem_gb = 64
+max_walltime = "3-00:00:00"            # fair use; raise only explicitly
 ```
 
 ```toml
@@ -185,10 +189,14 @@ max_mem_gb = 64
 type = "ssh"
 
 [access]
-jump_hosts = []
 host = ""                              # IP asked during setup
 username = ""
 auth = "prompt"
+account = "workstation"
+jump_hosts = []                        # gateway for off-site use, e.g. the SWC bastion
+jump_username = ""                     # your SWC username, if it differs
+jump_account = "swc"
+route = "auto"                         # direct when the host answers (ethernet, VPN), else via jump_hosts
 
 [paths]
 env_root = "~/python_envs"
@@ -204,23 +212,24 @@ Value precedence: command-line flag > environment variable > credential file > p
 Three modes per profile:
 
 - **`prompt`:** `ssh` asks on the terminal. The username and domain come from the profile.
-- **`credentials`:** a TOML file holds the username, domain and password, in sections named after profiles. The password can instead come from a `password_command` (macOS Keychain, `pass`, and so on), which keeps it out of plain text.
+- **`credentials`:** a TOML file holds passwords in sections named after *accounts* (`[swc]`, `[workstation]`); profiles say which account each hop uses (`account`, `jump_account`). The password can instead come from a `password_command` (macOS Keychain, `pass`, and so on), which keeps it out of plain text.
 - **`key`:** ordinary SSH keys. This wasn't requested but costs nothing, because system `ssh` already supports it. It's useful for the workstation and other hosts. SWC didn't allow key setup, so the `hpc` profile doesn't offer it.
 
 ```toml
 # ~/.local/share/code-on/credentials.toml, 0600 (or config.toml `credentials_file`, or CODE_ON_CREDENTIALS)
-[hpc]
-username = "..."
-domain = "ad.swc.ucl.ac.uk"
-password = "..."                       # or password_command = "..."
-entry_password = "..."                 # only if hpc-gw2 differs from the bastion
+[swc]                                  # bastion and hpc-gw2
+password_command = "..."               # or password = "..."
+
+[workstation]
+password_command = "..."
 ```
 
 Mechanics:
 - OpenSSH can't read a password from a file, so `credentials` mode uses `SSH_ASKPASS` with `SSH_ASKPASS_REQUIRE=force` (OpenSSH 8.4+, confirmed here at 10.2). A small `code-on _askpass` helper answers password prompts. The password never appears on a command line or in an environment variable.
-- The helper answers only prompts that look like a password prompt for a known host. Anything else, such as a one-time code, is passed to the user.
+- The helper answers only password prompts it can map to one account (from the host in the prompt, or the only account in the chain). Unmatched password prompts stop the login with a message; other prompts, such as host keys or one-time codes, go to the user.
 - code-on refuses a credential file with permissions looser than 0600.
 - `setup` asks a default login method (`default_auth` in config.toml) that new profiles get (`hpc` never gets `key`). Choosing `credentials` makes setup create the file and ask for a `password_command`, a stored password, or later (2026-11-11).
+- Before the first login, every account in the chain must have a password, or code-on names the missing entry and makes no login attempt (2026-11-12).
 - The bastion and `hpc-gw2` each ask for a password. With the `proxyjump` and `proxycommand` chains, both prompts appear on the client, so `prompt` mode shows two prompts and `credentials` mode answers both locally.
 - With the `forward` and `relay` chains, the second prompt appears inside the bastion session, where the local askpass helper can't see it. `credentials` mode then has to watch that session's terminal and type the password into it. This is more fragile, so `proxyjump` (then `proxycommand`) is preferred.
 
@@ -243,6 +252,7 @@ A background gateway has no terminal, and the harness owns the foreground one. I
   | `relay` | A long-lived `ssh -tt bastion ssh hpc-gw2` running a small Python relay on `hpc-gw2`, carrying HTTP streams over its stdin/stdout | Commands can run through the nested session | Always possible if a nested login works, but custom code and the slowest |
   | `direct` | Plain `ssh host` | Host reachable directly | For the workstation and simple servers |
 
+- **Route (2026-11-12):** `access.route` decides whether the jump hosts are used at all. `jump` always, `direct` never, `auto` only when a plain TCP connect to the host's SSH port fails (no login, so no password prompt). Decided once per connection.
 - **Login limits at SWC:** the `hpc` profile sets `chain = "proxyjump"` rather than `auto`, so setup makes no extra login attempts. After a failed password, code-on stops and asks the user instead of retrying. Automatic reconnects use long backoff and a small attempt limit.
 - One `ControlMaster`/`ControlPersist` connection per profile, so login happens once per session rather than on every command. The inner hop to `hpc-gw2` also reuses a connection in the `forward` and `relay` chains, so later commands don't prompt again.
 - Port forward with `-N -L 127.0.0.1:<rand>:<backend_host>:<port>`. Supervise it and reconnect with backoff.
@@ -250,21 +260,22 @@ A background gateway has no terminal, and the harness owns the foreground one. I
 - `local` transport skips SSH entirely.
 
 ### 3.2 Remote environments (uv)
-- The engine lives in a uv env under the profile's `env_root`, e.g. `/ceph/python_envs/USERNAME/code-on-vllm-<gpu-arch>`. code-on creates it on first use.
-- GPU architecture is part of the env name, because one shared `/ceph` env can't assume the same CUDA build for Blackwell and A100 nodes.
-- `UV_CACHE_DIR` and `UV_PYTHON_INSTALL_DIR` also point under `env_root`, so nothing lands in a small home quota.
+- The engine is one uv env, `code-on-vllm`, for every GPU type (the PyPI wheels cover all current architectures). It's a link to a dated build folder; a new install is checked with `import vllm` before the link moves, and running engines keep their folder (2026-11-12, replacing per-architecture envs).
+- Location: `env_root` if the folder exists (code-on doesn't create it), else `env_fallback` (`~/python_envs`). Sessions look in the same order, and an existing working env means `engine install` does nothing.
+- `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR` and a downloaded uv go in `<chosen folder>/.code-on-uv/`, so on hpc nothing lands in the home quota unless the fallback is used, and uninstall knows exactly what's code-on's.
 - On SLURM targets, env builds run as a short CPU job, not on `hpc-gw2`.
-- uv source, in order: PATH, then `target.uv_module` (`module load`, sourcing the usual Lmod init files when `module` isn't defined in a batch shell), then a download into `env_root/.bin`.
+- uv source, in order: PATH, then `target.uv_module` (`module load`, sourcing the usual Lmod init files when `module` isn't defined in a batch shell), then a download into `<chosen folder>/.code-on-uv/bin`.
 - code-on is installed only on the client. The target gets the engine env and the three shipped files in `run_dir`, nothing else (README "Install").
+- Envs are per user; sharing one install between users was tried and dropped (2026-11-12). vLLM's runtime caches (`~/.cache/vllm`, triton) still go to the user's home; moving them under `env_root` for small home quotas is a possible follow-up.
 - code-on itself on the workstation lives in `~/python_envs/code-on` (`UV_PROJECT_ENVIRONMENT`), not in a `.venv` in the repo.
 
 ### 3.3 Models
 **There's no default model per harness.** A model is chosen for each session and can change during it.
 
-- The source of truth is what's actually available on the target: the profile's `model_dir` (HF folders, HF cache layout and GGUFs), any extra paths in `extra_model_dirs` (e.g. `/mnt/ssd01/ai/hf-cache`), and whatever the ollama server reports. `code-on models` lists it. Existing models are used in place, never copied or moved.
+- The source of truth is what's actually available on the target: the profile's `model_dir` (HF folders, HF cache layout and GGUFs), any extra paths in `extra_model_dirs` (e.g. an HF cache folder), and whatever the ollama server reports. `code-on models` lists it. Existing models are used in place, never copied or moved.
 - `code-on pull <model>` downloads into `model_dir`, with `HF_HOME` set there. On SLURM it runs as a short CPU job.
 - `catalog/models.toml` is optional metadata only: tool-call parser, reasoning parser, VRAM, KV cost. For models it doesn't know, code-on reads `config.json`, then asks the user and saves the answer.
-- **Fit-checker:** combines the metadata with the GPU's free memory, read live from `nvidia-smi` rather than a fixed allowance, and with the profile's `[limits]`. It picks a max context and refuses what won't fit.
+- **Fit-checker:** combines the metadata with the GPU's free memory, read live from `nvidia-smi` rather than a fixed allowance, and with the profile's `[limits]`. It reserves a full context for each of `session.agents` concurrent agents, picks a max context and refuses what won't fit. On SLURM it requests the lowest `tier` GPU type that fits, then the smallest VRAM, so A100/H100 are used only when needed.
 
 **At session start:** with no `-m`, a picker lists the target's models with size, fit, max context and harness suitability, with the last-used model first. Without a terminal and without `-m`, code-on exits with the list.
 
@@ -294,8 +305,9 @@ A small bash script plus Python watchdog, copied to `~/.code-on/` on the target.
   - The job picks a free port, starts the engine, and writes `~/.code-on/jobs/<jobid>.json` (node, port, API key hash, model, state).
   - The client polls `squeue` and that file, then tunnels to `node:port`.
   - **Idle reaper:** the watchdog runs `scancel` on itself after `idle_timeout_min` without requests. Don't hold scarce A100s idle.
+  - **End of session:** when the last code-on harness session on the gateway exits, code-on cancels the job (`session.stop_on_exit`). Vanished sessions are noticed by the daemon within about a minute.
   - Partition comes from the fit-checker. The opt-in `--lowp` flag uses the preemptible `gpu_lowp`.
-  - Short jobs (default 8h) with transparent resubmission, instead of the full 10-day limit.
+  - Walltime 3 days by default and capped by `limits.max_walltime` (3 days) for fair use, instead of the 10-day partition limit. Transparent resubmission at walltime is still to do.
 
 ### 3.5 Engines (pluggable)
 
@@ -400,7 +412,7 @@ docs/compat-matrix.md
 - [ ] SSH into a node while holding a job there (`pam_slurm_adopt`), using one minimal CPU job.
 
 *Workstation, small model, within §9 budgets (or the §10 exception):*
-- [x] Serve small tool-capable models with vLLM, reusing `~/serving/vllm`.
+- [x] Serve small tool-capable models with an existing local vLLM install.
 - [x] Point claude, opencode and codex at it directly. All three connect, all three dialects handle tool calls, and `hermes` works. Only opencode finished the task, because the models are too small for the others.
 - [x] Prove Claude Code end to end on `Qwen/Qwen3-4B` (3/3, 2026-11-11). Codex was dropped from code-on the same day (see §3.7).
 - [x] First harness comparison on `Qwen/Qwen3-4B` (§9), toy repo only: Claude Code 3/3, opencode 3/3 with the reasoning fix. A harder, multi-file task is still to do.
@@ -442,7 +454,7 @@ docs/compat-matrix.md
 
 | Resource | Workstation | HPC |
 |---|---|---|
-| GPU | ≤ 10 GB VRAM (`--gpu-memory-utilization` ≈ 0.14) | 1 GPU, smallest suitable type, not `a100` |
+| GPU | ≤ 10 GB VRAM (`--gpu-memory-utilization` set from the card's size) | 1 GPU, lowest suitable tier, not `a100` |
 | CPU / RAM | ≤ 4 cores, ≤ 16 GB, `nice`d | ≤ 4 cores, ≤ 16 GB |
 | Model weights | ≤ 6 GB per model, two at most | same, on `/ceph` |
 | Duration | Stop the engine after each test | Walltime ≤ 30 min, `scancel` when done |
@@ -453,18 +465,18 @@ Also: at most 2 parallel agents, and test runs limited to a few workers.
 
 ## 10. Needed from the user
 
-Decided 2026-10-30: `model_dir` for `hpc` is `/ceph/harris/ai/models`, and small test models are downloaded for vLLM. The workstation uses `/mnt/ssd01/ai/models` plus the existing HF cache and ollama store unless the user prefers otherwise.
+Decided 2026-10-30: `model_dir` for `hpc` is `/ceph/harris/ai/models`, and small test models are downloaded for vLLM. The workstation's model folders live only in the user's local profile.
 
 Approved 2026-10-30: a one-off exception to the §9 weights limit for `Qwen/Qwen3-4B` (8.04 GB, 2 GB over budget), run through vLLM. Models of 1.5–1.7B can't complete agent tasks in Claude Code or Codex. The other §9 limits still apply, and this doesn't approve any larger model.
 
-Approved 2026-11-11: a one-off exception to the §9 VRAM limit for the `Qwen/Qwen3-4B` tests, `--gpu-memory-utilization 0.20` (about 15 GB) instead of 0.14. At 0.14 the bf16 weights leave room for only about 10k tokens of context, and the agent tests need 32k. The engine is still stopped after each test, and every other limit applies.
+Approved 2026-11-11: a one-off exception to the §9 VRAM limit for the `Qwen/Qwen3-4B` tests, `--gpu-memory-utilization 0.20` instead of 0.14. At 0.14 the bf16 weights leave room for only about 10k tokens of context, and the agent tests need 32k. The engine is still stopped after each test, and every other limit applies.
 
 Should be settled before regular HPC use, but doesn't block workstation work:
 2. **Does SWC policy allow this route?** Mostly settled 2026-11-11: ProxyJump works, so SSH forwarding through the bastion to `hpc-gw2` is enabled, not blocked. Still unconfirmed: whether SWC is happy with a long-lived `-L` tunnel from `hpc-gw2` to a model server on a compute node. Worth a short note to SWC IT before regular use, but it doesn't block work. Key setup caused a temporary logout, so still don't try keys.
    - Bastion check, 2026-11-11 (1 login, read-only): the banner reads "Ubuntu 24.04 LTS - Puppet controlled - Environment swc_ubuntu2404_generic", with no usage rules. Grepping the sshd config for forwarding settings printed nothing, so the config is either unreadable to users or sets no forwarding directives. Inconclusive, so still ask SWC IT.
 
 Not blocking:
-4. Workstation IP for the `workstation` profile. Is 172.24.162.18 stable and reachable from the Mac?
+4. The workstation's address lives only in the user's local profile. Is it stable, and reachable from the laptop directly (institute network or VPN) or only through the gateway? `route = "auto"` handles both.
 5. Whether SWC policy allows a stored password in a credential file. If not, `key` or `password_command` is the route.
 6. Git repo setup when you want it. Parallel worktrees aren't possible until then.
 

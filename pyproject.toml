@@ -29,7 +29,7 @@ packages = ["code_on"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
-  "gpu: needs the workstation GPU and a real vLLM (opt-in: -m gpu)",
+  "gpu: needs a local GPU, a real vLLM and CODE_ON_TEST_MODELS (opt-in: -m gpu)",
   "harness: runs real claude / opencode binaries against a fake engine",
 ]
 addopts = "-m 'not gpu' --ignore=tests/phase0"

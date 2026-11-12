@@ -18,6 +18,7 @@ import tomli_w
 from . import paths
 
 AUTH_METHODS = ("prompt", "credentials", "key")
+ROUTES = ("auto", "jump", "direct")
 # credentials_file: empty means the default, ~/.local/share/code-on/credentials.toml
 DEFAULT_CONFIG = {"default_profile": "hpc", "gateway_port": 4000, "default_auth": "prompt", "credentials_file": ""}
 
@@ -25,17 +26,18 @@ DEFAULT_CONFIG = {"default_profile": "hpc", "gateway_port": 4000, "default_auth"
 BASE_PROFILE: dict[str, Any] = {
     "type": "local",
     "access": {
-        "host": "", "port": 0, "jump_hosts": [], "chain": "direct", "username": "",
-        "auth": "prompt", "identity_file": "", "ssh_config": "", "ssh_options": [],
+        "host": "", "port": 0, "jump_hosts": [], "chain": "direct", "route": "jump", "username": "",
+        "jump_username": "", "account": "", "jump_account": "", "auth": "prompt", "identity_file": "", "ssh_config": "", "ssh_options": [],
     },
-    "paths": {"env_root": "~/python_envs", "model_dir": "", "extra_model_dirs": [], "run_dir": "~/.code-on"},
+    "paths": {"env_root": "~/python_envs", "env_fallback": "~/python_envs", "model_dir": "", "extra_model_dirs": [], "run_dir": "~/.code-on"},
     "target": {"python": "python3", "path_prefix": "", "bind": "", "uv_module": ""},
     "engine": {"name": "vllm", "vllm": "auto", "command": [], "extra_args": [], "prefix": [], "health_path": "/health"},
     "session": {"idle_timeout_min": 30, "max_context": 65536, "min_context": 16384, "max_output_tokens": 8192,
-                "switch_on_model_request": True},
-    "slurm": {"partition": "auto", "walltime": "8:00:00", "cpus": 8, "mem_gb": 64, "lowp": False,
+                "switch_on_model_request": True, "agents": 1, "stop_on_exit": True},
+    "slurm": {"partition": "auto", "walltime": "3-00:00:00", "cpus": 8, "mem_gb": 64, "lowp": False,
               "extra_sbatch": [], "gpu_types": [], "min_compute_cap": 8.0},
-    "limits": {"max_gpus": 1, "max_cpus": 8, "max_mem_gb": 64, "max_gpu_mem_fraction": 0.92},
+    "limits": {"max_gpus": 1, "max_cpus": 8, "max_mem_gb": 64, "max_gpu_mem_fraction": 0.92,
+               "max_walltime": "3-00:00:00"},
 }
 
 # Text of the profiles written by `code-on setup`, with comments for hand editing.
@@ -46,12 +48,15 @@ type = "slurm"
 [access]
 jump_hosts = ["ssh.swc.ucl.ac.uk"]
 host = "hpc-gw2"
-chain = "proxyjump"          # proxyjump | proxycommand | direct
-username = ""                # stored only on this machine
+chain = "proxyjump"          # proxyjump | proxycommand
+route = "jump"               # jump: always through jump_hosts | auto: straight to host when it answers | direct
+username = ""                # your SWC username, stored only on this machine
 auth = "prompt"              # prompt | credentials (key login isn't available at SWC)
+account = "swc"              # credentials.toml entry with the password; the bastion uses the same one
 
 [paths]
-env_root = "/ceph/python_envs/{username}"
+env_root = "/ceph/python_envs/{username}"   # your engine env, on the fast partition (used if the folder exists)
+env_fallback = "~/python_envs"   # used when env_root doesn't exist; a vLLM env is several GB
 model_dir = "/ceph/harris/ai/models"
 extra_model_dirs = []
 run_dir = "~/.code-on"       # on the cluster; must be visible from the compute nodes
@@ -61,11 +66,13 @@ uv_module = "uv"             # `module load` this for uv; code-on downloads uv i
 
 [session]
 idle_timeout_min = 30        # the job cancels itself after this long without requests
+stop_on_exit = true          # cancel the job when your last claude/opencode session ends
 max_context = 65536
+agents = 1                   # agents working at once; each gets the full context, so more needs a bigger GPU
 
 [slurm]
-partition = "auto"           # auto picks the smallest GPU that fits
-walltime = "8:00:00"
+partition = "auto"           # auto picks the least capable GPU that fits (see tier below)
+walltime = "3-00:00:00"      # job length; can't exceed limits.max_walltime
 cpus = 8
 mem_gb = 64
 lowp = false                 # allow the preemptible gpu_lowp partition
@@ -75,52 +82,62 @@ min_compute_cap = 8.0        # skip older GPUs (no bf16, weak vLLM support)
 max_gpus = 1
 max_cpus = 8
 max_mem_gb = 64
+max_walltime = "3-00:00:00"  # fair use: raise it here only if you really need longer jobs
 
-# GPU types the picker may request. compute_cap selects the engine build.
+# GPU types the picker may request. It takes the lowest tier that fits, then the smallest VRAM,
+# so scarce high-end cards (a100, h100, h200) are used only when a model needs them.
 [[slurm.gpu_types]]
 gres = "nvidia_geforce_rtx_2080"
+tier = 1
 vram_gb = 8
 compute_cap = "7.5"
 partitions = ["gpu"]
 
 [[slurm.gpu_types]]
 gres = "quadro_rtx_5000"
+tier = 1
 vram_gb = 16
 compute_cap = "7.5"
 partitions = ["gpu"]
 
 [[slurm.gpu_types]]
 gres = "nvidia_rtx_4000_ada_generation"
+tier = 1
 vram_gb = 20
 compute_cap = "8.9"
 partitions = ["gpu"]
 
 [[slurm.gpu_types]]
 gres = "a4500"
+tier = 1
 vram_gb = 20
 compute_cap = "8.6"
 partitions = ["gpu"]
 
 [[slurm.gpu_types]]
 gres = "a100"
+tier = 3
 vram_gb = 40
 compute_cap = "8.0"
 partitions = ["gpu", "a100"]
 
 [[slurm.gpu_types]]
 gres = "l40s"
+tier = 2
 vram_gb = 48
 compute_cap = "8.9"
 partitions = ["gpu", "gpu_lowp"]
 
 [[slurm.gpu_types]]
 gres = "h100"
+tier = 4
 vram_gb = 80
 compute_cap = "9.0"
 partitions = ["gpu_lowp"]
 
 [[slurm.gpu_types]]
 gres = "h200"
+tier = 4
 vram_gb = 141
 compute_cap = "9.0"
 partitions = ["gpu_lowp"]
@@ -134,15 +151,26 @@ type = "ssh"
 host = ""                    # IP or hostname; empty means this machine
 username = ""
 auth = "prompt"              # prompt | credentials | key
+account = "workstation"      # credentials.toml entry with this machine's password
+# Off the institute network, reach the workstation through a gateway (bastion). With route = "auto",
+# code-on goes straight to host when it answers on its SSH port (office network or VPN) and uses
+# jump_hosts otherwise.
+jump_hosts = []              # e.g. the hpc profile's bastion; empty = always direct
+jump_username = ""           # your username on the gateway (SWC), if different from username
+jump_account = "swc"         # credentials.toml entry for the gateway: the same account as the hpc profile
+chain = "proxyjump"          # how to go through the gateway: proxyjump | proxycommand
+route = "auto"               # auto | jump (always through the gateway) | direct (never)
 
 [paths]
-env_root = "~/python_envs"
+env_root = "~/python_envs"   # where `code-on engine install` puts the engine env
 model_dir = ""
 extra_model_dirs = []
 
 [session]
 idle_timeout_min = 30
+stop_on_exit = true          # stop the model when your last claude/opencode session ends
 max_context = 65536
+agents = 1
 
 [limits]
 max_gpu_mem_fraction = 0.92
@@ -219,6 +247,9 @@ def _local_addresses() -> set[str]:
     return names
 
 
+_LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+
+
 @dataclass
 class Profile:
     name: str
@@ -230,14 +261,39 @@ class Profile:
     @property
     def kind(self) -> str:
         """Effective target type: an ssh profile pointing at this machine runs locally."""
-        t = self.data["type"]
-        if t == "ssh" and not self.data["access"]["jump_hosts"] and self.data["access"]["host"] in _local_addresses():
+        t, a = self.data["type"], self.data["access"]
+        host = a["host"]
+        # This machine's own name or address means local, even when the profile also has a gateway
+        # for use from elsewhere. "localhost" behind a jump host is the jump host's localhost.
+        if t == "ssh" and host in _local_addresses() and (not a["jump_hosts"] or host not in _LOOPBACK):
             return "local"
         return t
 
     @property
     def username(self) -> str:
         return self.data["access"]["username"]
+
+    @property
+    def jump_username(self) -> str:
+        """Username on the jump hosts: its own setting, else the profile's username."""
+        return self.data["access"]["jump_username"] or self.username
+
+    @property
+    def account(self) -> str:
+        """credentials.toml entry for the profile's own host (default: the profile's name)."""
+        return self.data["access"]["account"] or self.name
+
+    @property
+    def jump_account(self) -> str:
+        """credentials.toml entry for the jump hosts (default: the same account as the host)."""
+        return self.data["access"]["jump_account"] or self.account
+
+    def env_roots(self) -> list[str]:
+        """Where the engine env is looked for: env_root, then env_fallback."""
+        roots = [self.expand(self.data["paths"]["env_root"])]
+        if (f := self.data["paths"]["env_fallback"]) and self.expand(f) not in roots:
+            roots.append(self.expand(f))
+        return roots
 
     def expand(self, s: str) -> str:
         """Fill {username} in path settings."""
@@ -256,6 +312,8 @@ def validate(p: Profile) -> list[str]:
         errs.append("access.host is empty")
     if a["chain"] not in ("auto", "proxyjump", "proxycommand", "direct"):
         errs.append(f"access.chain must be proxyjump, proxycommand or direct (got {a['chain']!r})")
+    if a["route"] not in ROUTES:
+        errs.append(f"access.route must be auto, jump or direct (got {a['route']!r})")
     if a["auth"] not in ("prompt", "credentials", "key"):
         errs.append(f"access.auth must be prompt, credentials or key (got {a['auth']!r})")
     if d["engine"]["name"] not in ("vllm", "custom"):
@@ -268,11 +326,30 @@ def validate(p: Profile) -> list[str]:
             errs.append(f"slurm.cpus ({s['cpus']}) is over limits.max_cpus ({lim['max_cpus']})")
         if s["mem_gb"] > lim["max_mem_gb"]:
             errs.append(f"slurm.mem_gb ({s['mem_gb']}) is over limits.max_mem_gb ({lim['max_mem_gb']})")
-        if not re.fullmatch(r"(\d+-)?\d{1,2}:\d{2}:\d{2}", s["walltime"]):
-            errs.append(f"slurm.walltime must look like 8:00:00 (got {s['walltime']!r})")
+        wall, cap = walltime_minutes(s["walltime"]), walltime_minutes(lim["max_walltime"])
+        if wall is None:
+            errs.append(f"slurm.walltime must look like 8:00:00 or 3-00:00:00 (got {s['walltime']!r})")
+        elif cap is None:
+            errs.append(f"limits.max_walltime must look like 3-00:00:00 (got {lim['max_walltime']!r})")
+        elif wall > cap:
+            errs.append(f"slurm.walltime ({s['walltime']}) is over limits.max_walltime ({lim['max_walltime']}); "
+                        "raise limits.max_walltime in the profile if you really need longer jobs")
+    if not isinstance(d["session"]["agents"], int) or d["session"]["agents"] < 1:
+        errs.append("session.agents must be a whole number, 1 or more")
     if not 0 < lim["max_gpu_mem_fraction"] <= 1:
         errs.append("limits.max_gpu_mem_fraction must be between 0 and 1")
     return errs
+
+
+def walltime_minutes(s: str) -> int | None:
+    """SLURM time ("8:00:00", "3-00:00:00", "3-12:00") in minutes, or None if it doesn't parse."""
+    m = re.fullmatch(r"(?:(\d+)-)?(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?", str(s).strip())
+    if not m:
+        return None
+    days, hours, mins, secs = (int(x) if x else 0 for x in m.groups())
+    if not m.group(1) and m.group(4) is None:  # "8:00" without days is minutes:seconds in SLURM; keep it strict
+        return None
+    return days * 1440 + hours * 60 + mins + (1 if secs else 0)
 
 
 def load_profile(name: str, *, username: str | None = None) -> Profile:
@@ -283,16 +360,26 @@ def load_profile(name: str, *, username: str | None = None) -> Profile:
         known = ", ".join(profile_names()) or "none yet; run `code-on setup`"
         raise ConfigError(f"no profile named {name!r} (profiles: {known})")
     data = deep_merge(BASE_PROFILE, read_toml(f))
+    a = data["access"]
+    # Older credentials files have one section per profile; use it when the named account is missing.
+    if a["account"] and not credentials.section(a["account"]) and credentials.section(name):
+        a["account"] = name
     # credentials file > profile; environment > credentials; flag > environment
-    cred = credentials.section(name)
-    if cred.get("username"):
-        data["access"]["username"] = cred["username"]
+    account = a["account"] or name
+    jump_account = a["jump_account"] or account
+    if (u := credentials.section(account).get("username")):
+        a["username"] = u
+    if jump_account != account and (u := credentials.section(jump_account).get("username")):
+        a["jump_username"] = u
+    if os.environ.get("CODE_ON_ROUTE"):
+        data["access"]["route"] = os.environ["CODE_ON_ROUTE"]
     if os.environ.get("CODE_ON_USERNAME"):
         data["access"]["username"] = os.environ["CODE_ON_USERNAME"]
     if username:
         data["access"]["username"] = username
     p = Profile(name, data)
     ui.add_redaction(p.username)
+    ui.add_redaction(p.jump_username)
     if (errs := validate(p)):
         raise ConfigError(f"profile {name!r}: " + "; ".join(errs))
     return p
@@ -314,7 +401,10 @@ def write_shipped_profile(name: str, overrides: dict | None = None) -> Path:
 def set_toml_value(text: str, dotted: str, value: Any) -> str:
     """Replace `key = ...` inside `[section]` in commented TOML, adding it if missing."""
     section, key = dotted.rsplit(".", 1) if "." in dotted else ("", dotted)
-    rendered = tomli_w.dumps({"v": value}).split("=", 1)[1].strip()
+    if isinstance(value, list):  # keep arrays on one line, so a trailing comment stays readable
+        rendered = "[" + ", ".join(tomli_w.dumps({"v": x}).split("=", 1)[1].strip() for x in value) + "]"
+    else:
+        rendered = tomli_w.dumps({"v": value}).split("=", 1)[1].strip()
     lines, cur, done = text.splitlines(), "", False
     out = []
     for line in lines:

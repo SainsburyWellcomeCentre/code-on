@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
-# Fake squeue: -h -j ID -o FMT. Prints RUNNING while the job's process lives.
+# Fake squeue: -h -j ID -o FMT (one job), or -h -u USER -o '%i %j' (live jobs with their names).
 D=$(cd "$(dirname "$0")" && pwd)/state
-while [ $# -gt 0 ]; do case $1 in -j) id=$2; shift;; -o) fmt=$2; shift;; esac; shift; done
+id=""; user=""
+while [ $# -gt 0 ]; do case $1 in -j) id=$2; shift;; -u) user=$2; shift;; -o) fmt=$2; shift;; esac; shift; done
+if [ -z "$id" ] && [ -n "$user" ]; then
+  for f in "$D"/*.pid; do
+    [ -e "$f" ] || continue
+    j=$(basename "$f" .pid); kill -0 "$(cat "$f")" 2>/dev/null || continue
+    echo "$j $(grep -m1 -- '--job-name=' "$D/$j.script" | sed 's/.*--job-name=//')"
+  done
+  exit 0
+fi
 pid=$(cat "$D/$id.pid" 2>/dev/null) || exit 0
 kill -0 "$pid" 2>/dev/null || exit 0
 if [ -f "$D/pending" ]; then st=PENDING; node=""; reason=Priority; else st=RUNNING; node=$(hostname); reason=None; fi

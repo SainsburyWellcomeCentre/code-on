@@ -103,7 +103,7 @@ def fit_for(profile: Profile, model: Model, gpus: list[dict]) -> dict:
     """Fit on a known GPU (local/ssh) or on the best GPU type from the profile (slurm)."""
     s, lim = profile["session"], profile["limits"]
     kw = dict(mem_fraction=lim["max_gpu_mem_fraction"], max_context=s["max_context"],
-              min_context=s["min_context"], model_max=model.model_max)
+              min_context=s["min_context"], model_max=model.model_max, agents=s["agents"])
     fixed = profile["engine"].get("fixed_context")
     if profile["type"] == "slurm":
         choice = pick_gpu_type(profile, model)
@@ -120,10 +120,14 @@ def fit_for(profile: Profile, model: Model, gpus: list[dict]) -> dict:
 
 
 def pick_gpu_type(profile: Profile, model: Model) -> dict | None:
-    """Smallest GPU type that fits the model with at least min_context, on an allowed partition."""
+    """The least capable GPU type that fits the model, with min_context for every agent, on an allowed partition.
+
+    Sorted by `tier` (1 = workstation-class cards, higher = scarcer high-end cards), then VRAM, so an
+    a100 or h100 is requested only when no lower-tier card can hold the model.
+    """
     s, sl, lim = profile["session"], profile["slurm"], profile["limits"]
     want = sl["partition"]
-    for g in sorted(profile.gpu_types(), key=lambda g: g["vram_gb"]):
+    for g in sorted(profile.gpu_types(), key=lambda g: (g.get("tier", 1), g["vram_gb"])):
         if float(g.get("compute_cap") or 99) < float(sl.get("min_compute_cap") or 0):
             continue
         parts = [p for p in g.get("partitions", []) if (sl["lowp"] or p != "gpu_lowp")]
@@ -133,7 +137,8 @@ def pick_gpu_type(profile: Profile, model: Model) -> dict | None:
             continue
         total = int(g["vram_gb"] * 1e9)
         p = fit.plan(model.weights_bytes, model.kv_per_token, total, total, mem_fraction=lim["max_gpu_mem_fraction"],
-                     max_context=s["max_context"], min_context=s["min_context"], model_max=model.model_max)
+                     max_context=s["max_context"], min_context=s["min_context"], model_max=model.model_max,
+                     agents=s["agents"])
         if p["fits"]:
             return {"gres": g["gres"], "partition": parts[0], "plan": p, "compute_cap": g.get("compute_cap", "")}
     return None

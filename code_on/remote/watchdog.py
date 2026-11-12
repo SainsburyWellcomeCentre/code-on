@@ -100,18 +100,16 @@ class Watchdog:
 
     # ---------- engine ----------
     def resolve_bin(self, engine):
-        argv = list(engine["argv"])
+        # A vLLM set in engine.vllm may be written as ~/...; expand it here, on the target.
+        argv = [os.path.expanduser(a) if a.startswith("~/") else a for a in engine["argv"]]
         idx = next((i for i, a in enumerate(argv) if a.startswith("auto:")), None)
         if idx is not None:
             tool = argv[idx][5:]
-            env_root = os.path.expanduser(engine.get("env_root") or "")
-            gpu = gpu_info()
-            cands = []
-            if env_root and gpu:
-                cands.append(os.path.join(env_root, "code-on-%s-sm%s" % (tool, gpu["compute_cap"].replace(".", "")),
-                                          "bin", tool))
-            if env_root:
-                cands.append(os.path.join(env_root, "code-on-%s" % tool, "bin", tool))
+            # env_root first (the fast partition on hpc), then env_fallback. One env serves every GPU
+            # type. `code-on-vllm` links to the current dated build, and the engine's scripts point
+            # into that build, so a later install never changes a running engine.
+            roots = [os.path.expanduser(r) for r in (engine.get("env_roots") or [engine.get("env_root") or ""]) if r]
+            cands = [os.path.join(r, "code-on-%s" % tool, "bin", tool) for r in roots]
             found = next((c for c in cands if os.access(c, os.X_OK)), None) or shutil.which(tool)
             if not found:
                 raise RuntimeError("%s not found on %s. Run `code-on engine install`." % (tool, socket.gethostname()))
@@ -126,7 +124,7 @@ class Watchdog:
         else:
             p = fit.plan(model["weights_bytes"], model["kv_per_token"], gpu["total"], gpu["free"],
                          mem_fraction=f["mem_fraction"], max_context=f["max_context"],
-                         min_context=f["min_context"], model_max=model.get("model_max"))
+                         min_context=f["min_context"], model_max=model.get("model_max"), agents=f.get("agents", 1))
             if not p["fits"]:
                 raise RuntimeError("%s doesn't fit this GPU: %s" % (model["name"], p["reason"]))
             ctx, util = p["context"], p["gpu_util"]

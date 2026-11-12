@@ -11,22 +11,23 @@ from .models import Model
 
 def spec(profile: Profile, model: Model) -> dict:
     e = profile["engine"]
-    env_root = profile.expand(profile["paths"]["env_root"])
+    roots = profile.env_roots()  # env_root, then env_fallback
+    env_root = roots[0]
     if e["name"] == "custom":
         return {"argv": list(e["prefix"]) + list(e["command"]) + list(e["extra_args"]), "env": {}, "env_root": env_root,
-                "health_path": e["health_path"]}
+                "env_roots": roots, "health_path": e["health_path"]}
     fam = model.family()
     exe = "auto:vllm" if e["vllm"] in ("", "auto") else profile.expand(e["vllm"])
     argv = list(e["prefix"]) + [exe, "serve", "{model_path}", "--served-model-name", "{served_name}",
             "--host", "{host}", "--port", "{port}",
             "--max-model-len", "{max_model_len}", "--gpu-memory-utilization", "{gpu_util}",
-            "--max-num-seqs", "4", "--enable-prefix-caching",
+            "--max-num-seqs", str(max(4, profile["session"]["agents"] * 2)), "--enable-prefix-caching",
             "--enable-auto-tool-choice", "--tool-call-parser", fam["tool_parser"]]
     if fam.get("reasoning_parser"):
         argv += ["--reasoning-parser", fam["reasoning_parser"]]
     argv += list(e["extra_args"])
     return {"argv": argv, "env": {"HF_HUB_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1"},
-            "env_root": env_root, "health_path": "/health"}
+            "env_root": env_root, "env_roots": roots, "health_path": "/health"}
 
 
 def compat(model: Model) -> dict:

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import config, credentials, daemon, harness, models, paths, transport, ui
+from . import config, credentials, daemon, envbuild, harness, models, paths, transport, ui
 
 
 class Report:
@@ -87,16 +87,16 @@ def run(profile_name: str | None, offline: bool) -> bool:
     if p.kind != "local":
         if not tr.alive():
             a = p["access"]
-            hops = len(a["jump_hosts"]) + 1 if a["chain"] != "direct" else 1
             if a["auth"] == "prompt":
-                ui.step(f"Logging in to {p.name} ({hops} password prompt{'s' if hops > 1 else ''})")
+                ui.step(f"Logging in to {p.name} {tr.via()} ({tr.login_plan()})")
             try:
                 tr.connect(interactive=True)
             except transport.TransportError as e:
                 rep.add("fail", "login", str(e))
                 ui.console.print(rep.t)
                 return False
-        rep.add("ok", "login", " → ".join([*p["access"]["jump_hosts"], p["access"]["host"]]))
+        route = f" (route = {p['access']['route']})" if p["access"]["jump_hosts"] else ""
+        rep.add("ok", "login", " → ".join([*tr.jumps(), p["access"]["host"]]) + route)
     py = p["target"]["python"]
     probe = (f"echo host=$(hostname); echo py=$({py} -c 'import sys;print(sys.version.split()[0])' 2>/dev/null); "
              "for c in nvidia-smi vllm uv sbatch squeue scancel; do echo \"$c=$(command -v $c)\"; done")
@@ -115,8 +115,14 @@ def run(profile_name: str | None, offline: bool) -> bool:
     else:
         rep.add("ok" if facts.get("nvidia-smi") else "warn", "nvidia-smi", facts.get("nvidia-smi") or "not found: no GPU?")
     if p["engine"]["name"] == "vllm":
-        env_root = p.expand(p["paths"]["env_root"])
-        e = tr.run(f"ls -d {env_root}/code-on-vllm-*/bin/vllm 2>/dev/null | head -n1").stdout.strip()
+        own = p["engine"]["vllm"]
+        if own not in ("", "auto"):  # engine.vllm: a vLLM installed another way
+            path = p.expand(own)
+            ok = tr.run(f"[ -x {envbuild.remote_path(path)} ] && echo ok").stdout.strip() == "ok"
+            e = f"{path} (engine.vllm)" if ok else ""
+        else:
+            globs = " ".join(f"{r}/code-on-vllm/bin/vllm" for r in p.env_roots())
+            e = tr.run(f"ls -d {globs} 2>/dev/null | head -n1").stdout.strip()
         where = e or facts.get("vllm", "")
         hint = "run: code-on engine install" + (f" {p.name}" if profile_name else "")
         rep.add("ok" if where else "warn", "vllm", where or ("not on the login host (fine if the env is built); " if p["type"] == "slurm" else "not found; ") + ("" if where else hint))

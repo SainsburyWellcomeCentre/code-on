@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("CODE_ON_HOME", str(tmp_path / "home"))
-    for k in ("CODE_ON_USERNAME", "CODE_ON_PROFILE", "CODE_ON_PORT"):
+    for k in ("CODE_ON_USERNAME", "CODE_ON_PROFILE", "CODE_ON_PORT", "CODE_ON_ROUTE", "CODE_ON_CREDENTIALS"):
         monkeypatch.delenv(k, raising=False)
     return tmp_path / "home"
 
@@ -43,7 +43,7 @@ def test_set_toml_value_keeps_comments():
     assert data["access"]["username"] == "alice"
     assert data["paths"]["model_dir"] == "/data/models"
     assert data["session"]["new_key"] == 5
-    assert "# stored only on this machine" in text
+    assert "stored only on this machine" in text
     assert len(data["slurm"]["gpu_types"]) == 8
 
 
@@ -113,32 +113,82 @@ def test_askpass_prompt_parsing(prompt, is_pw, host):
     assert askpass.parse_prompt(prompt) == (is_pw, host)
 
 
-def _askpass(home, prompt, hosts="ssh.swc.ucl.ac.uk,hpc-gw2"):
+def _askpass(home, prompt, hosts="ssh.swc.ucl.ac.uk,hpc-gw2", accounts="swc,swc"):
     env = {**os.environ, "CODE_ON_HOME": str(home), "CODE_ON_ASKPASS_PROFILE": "hpc",
-           "CODE_ON_ASKPASS_HOSTS": hosts, "CODE_ON_ASKPASS_STATE": str(home)}
+           "CODE_ON_ASKPASS_HOSTS": hosts, "CODE_ON_ASKPASS_ACCOUNTS": accounts, "CODE_ON_ASKPASS_STATE": str(home)}
     return subprocess.run([sys.executable, "-m", "code_on", "_askpass", prompt], env=env, capture_output=True,
                           text=True, stdin=subprocess.DEVNULL, start_new_session=True, timeout=20)
 
 
-def test_askpass_answers_once_and_never_retries(home):
+def _creds(text):
     from code_on import paths
     cf = paths.credentials_file()
-    cf.parent.mkdir(parents=True)
-    cf.write_text('[hpc]\npassword = "pw1"\nentry_password = "pw2"\n')
+    cf.parent.mkdir(parents=True, exist_ok=True)
+    cf.write_text(text)
     cf.chmod(0o600)
-    r = _askpass(home, "(alice@ssh.swc.ucl.ac.uk) Password: ")
+
+
+def test_askpass_answers_once_and_never_retries(home):
+    _creds('[swc]\npassword = "pw1"\n')
+    r = _askpass(home, "(alice@ssh.swc.ucl.ac.uk) Password: ")  # one SWC account for both hops
     assert r.returncode == 0 and r.stdout == "pw1\n"
     r = _askpass(home, "(alice@hpc-gw2) Password: ")
-    assert r.returncode == 0 and r.stdout == "pw2\n"
+    assert r.returncode == 0 and r.stdout == "pw1\n"
     r = _askpass(home, "(alice@hpc-gw2) Password: ")  # same host again: wrong password, don't retry
     assert r.returncode == 1 and "not retrying" in r.stderr
+
+
+def test_askpass_bare_prompt_with_one_account(home):
+    _creds('[swc]\npassword = "pw1"\n')
+    assert _askpass(home, "Password: ").stdout == "pw1\n"  # no host named, but one account covers the chain
+
+
+def test_askpass_two_accounts_gateway_then_workstation(home):
+    """Workstation behind the SWC bastion: the first password is the SWC one, the second the workstation's."""
+    _creds('[swc]\npassword_command = "echo swc-pw"\n[workstation]\npassword_command = "echo ws-pw"\n')
+    hosts, accounts = "ssh.swc.ucl.ac.uk,ws.example.org", "swc,workstation"
+    assert _askpass(home, "(bob@ssh.swc.ucl.ac.uk) Password: ", hosts, accounts).stdout == "swc-pw\n"
+    assert _askpass(home, "(alice@ws.example.org) Password: ", hosts, accounts).stdout == "ws-pw\n"
+    # Direct route: only the workstation is in the chain.
+    assert _askpass(home, "Password: ", "ws.example.org", "workstation").stdout == "ws-pw\n"
+
+
+def test_askpass_stops_with_a_message_when_it_cant_tell(home):
+    _creds('[swc]\npassword = "swc-pw"\n[workstation]\npassword = "ws-pw"\n')
+    r = _askpass(home, "Password: ", "ssh.swc.ucl.ac.uk,ws.example.org", "swc,workstation")
+    assert r.returncode == 1 and r.stdout == "" and "won't guess" in r.stderr and "code-on setup" in r.stderr
+    r = _askpass(home, "(a@hpc-gw2) Password: ", "ssh.swc.ucl.ac.uk,hpc-gw2", "swc,missing")
+    assert r.returncode == 1 and r.stdout == "" and "[missing]" in r.stderr
+
+
+def test_preflight_refuses_to_log_in_without_every_password(home):
+    from code_on import config, transport
+    config.write_shipped_profile("workstation", {"access.host": "ws.example.org", "access.auth": "credentials",
+                                                  "access.jump_hosts": ["gw.example.org"], "access.route": "jump"})
+    _creds('[workstation]\npassword = "ws-pw"\n')
+    tr = transport.SSH(config.load_profile("workstation"))
+    assert tr.accounts() == ["swc", "workstation"]
+    assert "gw.example.org (swc), then ws.example.org (workstation)" in tr.login_plan()
+    with pytest.raises(transport.TransportError, match=r"account \[swc\] \(gw.example.org\)"):
+        tr.check_credentials()
+    _creds('[workstation]\npassword = "ws-pw"\n[swc]\npassword_command = "exit 1"\n')
+    tr.check_credentials()  # both present is enough; the command isn't run just to check
+
+
+def test_old_per_profile_credentials_section_still_works(home):
+    from code_on import config
+    config.write_shipped_profile("hpc")
+    _creds('[hpc]\npassword = "pw"\n')
+    assert config.load_profile("hpc").account == "hpc"  # no [swc] yet, so the old [hpc] section is used
+    _creds('[hpc]\npassword = "pw"\n[swc]\npassword = "pw"\n')
+    assert config.load_profile("hpc").account == "swc"
 
 
 def test_askpass_ignores_other_hosts_and_prompts(home):
     from code_on import paths
     cf = paths.credentials_file()
     cf.parent.mkdir(parents=True)
-    cf.write_text('[hpc]\npassword = "pw1"\n')
+    cf.write_text('[swc]\npassword = "pw1"\n')
     cf.chmod(0o600)
     # No terminal in tests, so anything not ours fails instead of leaking the password.
     assert _askpass(home, "(alice@evil.example.com) Password: ").stdout == ""
@@ -148,7 +198,10 @@ def test_askpass_ignores_other_hosts_and_prompts(home):
 # ---------- fit ----------
 QWEN3_4B = {"num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
             "hidden_size": 2560, "max_position_embeddings": 40960, "torch_dtype": "bfloat16"}
-GPU = 73415 * 1024 * 1024
+GPU = 80 * 1024 ** 3
+# vLLM 0.28 needed about 1.2 GB on top of weights and KV cache in the Qwen3-4B measurements
+# (compat matrix). A plan that leaves less than this makes vLLM refuse to start.
+VLLM_OVERHEAD = 1_200_000_000
 
 
 def test_kv_bytes_qwen3_4b():
@@ -156,16 +209,21 @@ def test_kv_bytes_qwen3_4b():
     assert fit.kv_bytes_per_token(QWEN3_4B) == 147456
 
 
-def test_fit_matches_measured_vllm_capacity():
-    """vLLM 0.28 measured 42,768 tokens at util 0.20 and 10,352 at 0.14 for Qwen3-4B (8.04 GB).
-    Our plan must stay at or below those, or vLLM refuses to start."""
+@pytest.mark.parametrize("gpu_gib", [24, 48, 80])
+def test_fit_leaves_vllm_its_overhead(gpu_gib):
     from code_on import fit
-    w, kv = 8_044_000_000, 147456
-    p = fit.plan(w, kv, GPU, GPU, mem_fraction=0.20, max_context=131072, min_context=8192, model_max=40960)
-    assert p["fits"] and p["context"] <= 40960 and p["gpu_util"] <= 0.20
-    p = fit.plan(w, kv, GPU, GPU, mem_fraction=0.14, max_context=131072, min_context=4096)
-    assert p["fits"] and p["context"] <= 10352
-    p = fit.plan(w, kv, GPU, GPU, mem_fraction=0.14, max_context=131072, min_context=16384)
+    total, w, kv = gpu_gib * 1024 ** 3, 8_044_000_000, 147456
+    for util in (0.20, 0.5, 0.9):
+        p = fit.plan(w, kv, total, total, mem_fraction=util, max_context=131072, min_context=4096, model_max=40960)
+        if p["fits"]:
+            assert p["gpu_util"] <= util and p["context"] <= 40960
+            assert w + p["context"] * kv + VLLM_OVERHEAD <= p["gpu_util"] * total
+
+
+def test_fit_refuses_when_context_floor_is_too_high():
+    from code_on import fit
+    total = 16 * 1024 ** 3
+    p = fit.plan(8_044_000_000, 147456, total, total, mem_fraction=0.6, max_context=131072, min_context=65536)
     assert not p["fits"] and "needs" in p["reason"]
 
 
@@ -269,7 +327,7 @@ def test_sbatch_rendering_respects_limits():
     s = render_sbatch(p, "abcd", "/home/u/.code-on", "/home/u/.code-on/sessions/abcd.spec.json",
                       {"gpu_type": "l40s", "partition": "gpu"})
     assert "#SBATCH --gres=gpu:l40s:1" in s and "#SBATCH --partition=gpu" in s
-    assert "#SBATCH --cpus-per-task=4" in s and "#SBATCH --mem=16G" in s and "--time=8:00:00" in s
+    assert "#SBATCH --cpus-per-task=4" in s and "#SBATCH --mem=16G" in s and "--time=3-00:00:00" in s
     assert "api" not in s.lower()  # the key never goes on the batch script
 
 
@@ -321,9 +379,11 @@ def test_redaction():
 def _fake_uv(bindir: Path):
     bindir.mkdir(parents=True)
     uv = bindir / "uv"
+    # venv: make bin/ with a python stub that passes the import check unless FAKE_BROKEN is set.
     uv.write_text('#!/bin/bash\n'
-                  'if [ "$1" = venv ]; then mkdir -p "${@: -1}/bin"; fi\n'
-                  'if [ "$1" = pip ]; then mkdir -p "$(dirname "$4")" && touch "$(dirname "$4")/vllm"; fi\n')
+                  'if [ "$1" = venv ]; then d="${@: -1}/bin"; mkdir -p "$d"\n'
+                  '  printf \'#!/bin/sh\\n[ -z "$FAKE_BROKEN" ] && echo vllm fake\\n\' > "$d/python"; chmod +x "$d/python"; fi\n'
+                  'if [ "$1" = pip ]; then touch "$(dirname "$4")/vllm"; chmod +x "$(dirname "$4")/vllm"; fi\n')
     uv.chmod(0o755)
 
 
@@ -333,7 +393,8 @@ def _run_install(tmp_path, uv_module, with_module_fn):
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
     if with_module_fn:  # what Lmod provides: a shell function that edits PATH
         env["BASH_FUNC_module%%"] = f'() {{ [ "$1" = load ] && [ "$2" = uv ] && export PATH={tmp_path}/modbin:$PATH; }}'
-    s = envbuild.script(str(tmp_path / "envs"), "8.0", uv_module=uv_module)
+    (tmp_path / "envs").mkdir(exist_ok=True)  # the env_root folder exists, so it's used
+    s = envbuild.script(str(tmp_path / "envs"), uv_module=uv_module)
     s = s.replace("curl -LsSf", "false && curl")  # never download in tests
     return subprocess.run(["bash", "-c", s], env=env, capture_output=True, text=True, timeout=30)
 
@@ -342,7 +403,7 @@ def test_engine_install_uses_uv_module(tmp_path):
     r = _run_install(tmp_path, "uv", with_module_fn=True)
     assert r.returncode == 0, r.stderr
     assert "using uv from module uv" in r.stdout
-    assert "vllm ready:" in r.stdout and (tmp_path / "envs/code-on-vllm-sm80/bin/vllm").exists()
+    assert "vllm ready:" in r.stdout and (tmp_path / "envs/code-on-vllm/bin/vllm").exists()
 
 
 def test_engine_install_without_module_falls_back_to_download(tmp_path):
@@ -414,3 +475,244 @@ def test_config_folders_are_private(home):
     config.write_shipped_profile("hpc")
     for d in (paths.config_dir(), paths.profiles_dir()):
         assert stat.S_IMODE(d.stat().st_mode) == 0o700
+
+
+# ---------- route: direct on the office network or VPN, through the gateway elsewhere ----------
+def _ws_profile(route, host="ws.example.org", port=0):
+    from code_on import config
+    config.write_shipped_profile("workstation", {"access.host": host, "access.username": "alice",
+                                                  "access.jump_hosts": ["gw.example.org"],
+                                                  "access.jump_username": "bob", "access.route": route,
+                                                  "access.port": port})
+    return config.load_profile("workstation")
+
+
+def test_route_auto_goes_direct_when_host_answers(monkeypatch):
+    from code_on import transport
+    tr = transport.SSH(_ws_profile("auto"))
+    monkeypatch.setattr(tr, "reachable", lambda: True)
+    assert tr.jumps() == [] and tr.chain_args() == [] and tr.via() == "directly"
+    assert tr.hosts() == ["ws.example.org"]
+
+
+def test_route_auto_uses_gateway_when_host_is_unreachable(monkeypatch):
+    from code_on import transport
+    tr = transport.SSH(_ws_profile("auto"))
+    monkeypatch.setattr(tr, "reachable", lambda: False)
+    assert tr.chain_args() == ["-J", "bob@gw.example.org"]  # the gateway's own username
+    assert tr.hosts() == ["gw.example.org", "ws.example.org"] and "gw.example.org" in tr.via()
+    assert tr.target_args()[-3:] == ["-l", "alice", "ws.example.org"]
+
+
+def test_route_jump_and_direct_never_probe(monkeypatch):
+    from code_on import transport
+    for route, want in (("jump", ["-J", "bob@gw.example.org"]), ("direct", [])):
+        tr = transport.SSH(_ws_profile(route))
+        monkeypatch.setattr(tr, "reachable", lambda: pytest.fail("probed"))
+        assert tr.chain_args() == want
+
+
+def test_route_env_override(monkeypatch):
+    monkeypatch.setenv("CODE_ON_ROUTE", "direct")
+    assert _ws_profile("jump")["access"]["route"] == "direct"
+
+
+def test_reachable_probe_is_a_plain_tcp_connect():
+    import socket
+    from code_on import transport
+    srv = socket.socket()
+    srv.bind(("127.0.0.2", 0))  # loopback, but not one of this machine's names, so the profile stays remote
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    try:
+        assert transport.SSH(_ws_profile("auto", "127.0.0.2", port)).reachable() is True
+    finally:
+        srv.close()
+    assert transport.SSH(_ws_profile("auto", "127.0.0.2", port)).reachable(timeout=1) is False
+
+
+def test_workstation_profile_on_the_workstation_itself_is_local():
+    import socket
+    assert _ws_profile("auto", socket.gethostname()).kind == "local"  # gateway set, but we're on the machine
+    assert _ws_profile("auto", "localhost").kind == "ssh"  # behind a gateway, localhost is the gateway's
+
+
+def test_jump_username_is_redacted():
+    from code_on import ui
+    _ws_profile("jump")
+    assert ui.redact("bob@gw alice@ws") == "$U@gw $U@ws"
+
+
+# ---------- where the engine env lives ----------
+def test_engine_spec_looks_in_env_root_then_fallback():
+    from code_on import config, engines, models
+    config.write_shipped_profile("hpc", {"access.username": "alice"})
+    s = engines.spec(config.load_profile("hpc"), models.Model("Qwen3-4B", "/a", 1, {}))
+    assert s["env_roots"] == ["/ceph/python_envs/alice", "~/python_envs"]
+    config.write_shipped_profile("workstation")
+    assert config.load_profile("workstation").env_roots() == ["~/python_envs"]  # same folder, listed once
+
+
+def test_watchdog_prefers_env_root_over_fallback(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "code_on"))  # fit.py, which sits next to the watchdog on a target
+    monkeypatch.syspath_prepend(str(ROOT / "code_on" / "remote"))
+    import watchdog
+    wd = watchdog.Watchdog.__new__(watchdog.Watchdog)
+    roots = [str(tmp_path / "ceph"), str(tmp_path / "home")]
+    for root in roots:
+        b = Path(root) / "code-on-vllm-20261112-0000" / "bin"
+        b.mkdir(parents=True)
+        (b / "vllm").write_text("#!/bin/sh\n")
+        (b / "vllm").chmod(0o755)
+    (tmp_path / "home" / "code-on-vllm").symlink_to("code-on-vllm-20261112-0000")
+    assert wd.resolve_bin({"argv": ["auto:vllm"], "env_roots": roots})[0] == str(tmp_path / "home/code-on-vllm/bin/vllm")
+    (tmp_path / "ceph" / "code-on-vllm").symlink_to("code-on-vllm-20261112-0000")
+    assert wd.resolve_bin({"argv": ["auto:vllm"], "env_roots": roots})[0] == str(tmp_path / "ceph/code-on-vllm/bin/vllm")
+
+
+def _install(tmp_path, env=None, primary=True, upgrade=False):
+    """Run the install script with a fake uv. HOME is tmp_path, so the fallback is tmp_path/python_envs."""
+    from code_on import envbuild
+    if not (tmp_path / "bin/uv").exists():
+        _fake_uv(tmp_path / "bin")
+    if primary:
+        (tmp_path / "ceph").mkdir(exist_ok=True)
+    s = envbuild.script(str(tmp_path / "ceph"), "~/python_envs", upgrade=upgrade).replace("curl -LsSf", "false && curl")
+    base = {"PATH": f"{tmp_path}/bin:/usr/bin:/bin", "HOME": str(tmp_path), **(env or {})}
+    return subprocess.run(["bash", "-c", s], env=base, capture_output=True, text=True, timeout=30)
+
+
+def test_engine_install_uses_env_root_when_it_exists(tmp_path):
+    r = _install(tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "ceph/code-on-vllm/bin/vllm").exists() and not (tmp_path / "python_envs").exists()
+    from code_on import envbuild
+    assert 'UV_CACHE_DIR="$ENV_ROOT/{uvdir}/cache"' in envbuild.SCRIPT and envbuild.UV_DIR == ".code-on-uv"
+
+
+def test_engine_install_falls_back_to_home_when_env_root_is_missing(tmp_path):
+    r = _install(tmp_path, primary=False)
+    assert r.returncode == 0, r.stderr
+    assert not (tmp_path / "ceph").exists()  # code-on doesn't create the fast-partition folder
+    assert (tmp_path / "python_envs/code-on-vllm/bin/vllm").exists()
+    assert "fallback" in r.stdout and "home quota" in r.stdout
+
+
+def test_engine_install_skips_when_an_env_already_works(tmp_path):
+    assert _install(tmp_path).returncode == 0
+    first = os.readlink(tmp_path / "ceph/code-on-vllm")
+    r = _install(tmp_path)
+    assert r.returncode == 0 and "already installed" in r.stdout and "building" not in r.stdout
+    assert os.readlink(tmp_path / "ceph/code-on-vllm") == first
+    # An env in the fallback also counts, even once the fast-partition folder exists.
+    other = tmp_path / "other"
+    other.mkdir()
+    assert _install(other, primary=False).returncode == 0
+    r = _install(other)
+    assert "already installed" in r.stdout and str(other / "python_envs") in r.stdout
+
+
+# ---------- privacy: nothing that identifies the user's machines (PLAN standing rule 11) ----------
+def test_no_machine_details_in_repo():
+    """Docs, code and tests must not name this machine or carry private addresses or local disk paths.
+
+    Patterns are built at runtime so this file doesn't match itself. Shared SWC facts are fine.
+    """
+    import re
+    import socket
+    r = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip("not a git checkout")
+    patterns = {
+        "private IPv4 address": re.compile(r"(?<![\d.])(10|192\.168|172\.(1[6-9]|2\d|3[01]))(\.\d{1,3}){2,3}(?![\d.])"),
+        "local mount path": re.compile("/" + "mnt" + r"/\w"),
+        "home-folder path": re.compile("/" + "home" + r"/[a-z_][\w.-]+"),  # one-letter placeholders are fine
+    }
+    host = socket.gethostname().split(".")[0]
+    if len(host) >= 4 and host not in ("localhost", "ubuntu", "debian"):
+        patterns["this machine's hostname"] = re.compile(rf"\b{re.escape(host)}\b", re.IGNORECASE)
+    found = []
+    for name in r.stdout.split():
+        if name == "uv.lock":
+            continue
+        try:
+            text = (ROOT / name).read_text()
+        except (UnicodeDecodeError, OSError):
+            continue
+        for what, rx in patterns.items():
+            for m in rx.finditer(text):
+                line = text.count("\n", 0, m.start()) + 1
+                found.append(f"{name}:{line}: {what}")
+    assert not found, "machine details in the repo (PLAN rule 11):\n" + "\n".join(found)
+
+
+def test_engine_upgrade_builds_beside_the_old_env_and_switches_after_the_check(tmp_path):
+    import time
+    assert _install(tmp_path).returncode == 0
+    link = tmp_path / "ceph/code-on-vllm"
+    first = os.readlink(link)
+    time.sleep(1.1)  # dated folder names have one-second resolution
+    r = _install(tmp_path, {"FAKE_BROKEN": "1"}, upgrade=True)  # a broken build never becomes current
+    assert r.returncode == 3 and os.readlink(link) == first and "still points at the previous one" in r.stderr
+    time.sleep(1.1)
+    r = _install(tmp_path, upgrade=True)
+    assert r.returncode == 0 and os.readlink(link) != first
+    assert (tmp_path / "ceph" / first).is_dir() and "kept for rollback" in r.stdout  # running sessions keep theirs
+
+
+def test_engine_install_needs_no_gpu_type():
+    import inspect
+    from code_on import cli, envbuild
+    assert "gpu_type" not in inspect.signature(cli.engine_install).parameters
+    assert "nvidia-smi" not in envbuild.SCRIPT
+
+
+# ---------- GPU choice, agents, walltime ----------
+def test_picker_prefers_lower_tier_over_a100():
+    """A model too big for the 20 GB cards goes to an l40s (tier 2) before an a100 (tier 3)."""
+    from code_on import config, models
+    config.write_shipped_profile("hpc")
+    p = config.load_profile("hpc")
+    m = models.Model("Big", "/b", 24_000_000_000, {"num_hidden_layers": 40, "num_attention_heads": 32,
+                                                   "num_key_value_heads": 8, "head_dim": 128})
+    assert models.pick_gpu_type(p, m)["gres"] == "l40s"
+    small = models.Model("Small", "/s", 4_000_000_000, {"num_hidden_layers": 36, "num_attention_heads": 32,
+                                                        "num_key_value_heads": 8, "head_dim": 128})
+    assert models.pick_gpu_type(p, small)["gres"] in ("nvidia_rtx_4000_ada_generation", "a4500")
+
+
+def test_more_agents_need_more_memory():
+    from code_on import config, fit, models
+    total, w, kv = 48 * 1024 ** 3, 8_000_000_000, 147456
+    one = fit.plan(w, kv, total, total, mem_fraction=0.9, max_context=131072, min_context=16384)
+    three = fit.plan(w, kv, total, total, mem_fraction=0.9, max_context=131072, min_context=16384, agents=3)
+    assert one["fits"] and three["fits"] and three["context"] < one["context"]
+    assert w + 3 * three["context"] * kv + VLLM_OVERHEAD <= three["gpu_util"] * total  # room for all three
+    assert not fit.plan(w, kv, 16 * 1024 ** 3, 16 * 1024 ** 3, mem_fraction=0.9, max_context=131072,
+                        min_context=32768, agents=4)["fits"]
+    config.write_shipped_profile("hpc", {"session.agents": 8})  # 8 x 16k context: ~19 GB of KV cache
+    p = config.load_profile("hpc")
+    small = models.Model("Small", "/s", 4_000_000_000, {"num_hidden_layers": 36, "num_attention_heads": 32,
+                                                        "num_key_value_heads": 8, "head_dim": 128})
+    assert models.pick_gpu_type(p, small)["gres"] not in ("nvidia_rtx_4000_ada_generation", "a4500")
+
+
+def test_walltime_capped_at_three_days_unless_the_profile_says_so():
+    from code_on import config
+    config.write_shipped_profile("hpc")
+    p = config.load_profile("hpc")
+    assert p["slurm"]["walltime"] == "3-00:00:00" and p["limits"]["max_walltime"] == "3-00:00:00"
+    config.write_shipped_profile("hpc", {"slurm.walltime": "5-00:00:00"})
+    with pytest.raises(config.ConfigError, match="max_walltime"):
+        config.load_profile("hpc")
+    config.write_shipped_profile("hpc", {"slurm.walltime": "5-00:00:00", "limits.max_walltime": "7-00:00:00"})
+    assert config.load_profile("hpc")["slurm"]["walltime"] == "5-00:00:00"
+
+
+def test_watchdog_expands_home_in_engine_vllm(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "code_on"))
+    monkeypatch.syspath_prepend(str(ROOT / "code_on" / "remote"))
+    import watchdog
+    wd = watchdog.Watchdog.__new__(watchdog.Watchdog)
+    argv = wd.resolve_bin({"argv": ["nice", "~/.local/bin/vllm", "serve", "/models/x"]})
+    assert argv[1] == os.path.expanduser("~/.local/bin/vllm") and argv[3] == "/models/x"

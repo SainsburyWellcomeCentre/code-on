@@ -123,7 +123,8 @@ class Manager:
 
     def watchdog_fit(self) -> dict:
         s, lim = self.profile["session"], self.profile["limits"]
-        f = {"mem_fraction": lim["max_gpu_mem_fraction"], "max_context": s["max_context"], "min_context": s["min_context"]}
+        f = {"mem_fraction": lim["max_gpu_mem_fraction"], "max_context": s["max_context"], "min_context": s["min_context"],
+             "agents": s["agents"]}
         e = self.profile["engine"]
         if e.get("fixed_context"):
             f["fixed_context"] = e["fixed_context"]

@@ -1,8 +1,14 @@
-"""Optional credentials file (mode 0600), one section per profile.
+"""Optional credentials file (mode 0600): one section per account, not per profile.
 
-    [hpc]
-    username = "..."
+    [swc]                                # your SWC account: the bastion and hpc-gw2
     password_command = "pass show swc"   # or: password = "..."
+
+    [workstation]                        # your workstation account
+    password_command = "pass show ws"
+
+Profiles name the account for each hop: `access.account` for the host itself and
+`access.jump_account` for the gateway. hpc uses swc for both; workstation uses workstation,
+plus swc when it goes through the gateway.
 
 Location: see paths.credentials_file() (default ~/.local/share/code-on/credentials.toml).
 """
@@ -45,17 +51,21 @@ def section(profile: str) -> dict:
         return {}
 
 
-def password(profile: str, hop: str = "") -> str | None:
-    """Password for a profile; `hop` may be "entry" for a different second-hop password."""
-    s = load().get(profile, {})
-    if hop and s.get(f"{hop}_password"):
-        return s[f"{hop}_password"]
-    if s.get("password_command"):
-        r = subprocess.run(s["password_command"], shell=True, capture_output=True, text=True, timeout=60)
+def has_password(account: str) -> bool:
+    """True if the account has a password or password_command (without running the command)."""
+    sec = section(account)
+    return bool(sec.get("password_command") or sec.get("password"))
+
+
+def password(account: str) -> str | None:
+    """The account's password: password_command's output, else the stored password."""
+    sec = load().get(account, {})
+    if (cmd := sec.get("password_command")):
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
-            raise CredentialsError(f"password_command for [{profile}] failed")
+            raise CredentialsError(f"password_command for [{account}] failed")
         return r.stdout.rstrip("\n")
-    return s.get("password")
+    return sec.get("password") or None
 
 
 def save_section(profile: str, values: dict) -> "os.PathLike":

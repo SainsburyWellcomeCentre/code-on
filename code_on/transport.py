@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -71,11 +72,80 @@ class SSH:
         a = profile["access"]
         self.a = a
         self.user = a["username"]
+        self.jump_user = profile.jump_username
         self.ctl = str(paths.ssh_control_dir() / f"{profile.name}.sock")
+        self._jumps: list[str] | None = None
+
+    # ---------- route ----------
+    def jumps(self) -> list[str]:
+        """Jump hosts used for this connection, decided once.
+
+        route = "jump": always the profile's jump_hosts. "direct": none. "auto": none when the host
+        answers on its SSH port from here (office network or VPN), else the jump hosts. The check is a
+        plain TCP connect, not a login, so it costs no password prompt.
+        """
+        if self._jumps is None:
+            a, route = self.a, self.a["route"]
+            if not a["jump_hosts"] or a["chain"] == "direct" or route == "direct":
+                self._jumps = []
+            elif route == "auto" and self.reachable():
+                self._jumps = []
+            else:
+                self._jumps = list(a["jump_hosts"])
+        return self._jumps
+
+    def via(self) -> str:
+        """Human description of the route, for messages."""
+        j = self.jumps()
+        return "through " + ", ".join(_split_host(x, "")[1] for x in j) if j else "directly"
+
+    def reachable(self, timeout: float = 3.0) -> bool:
+        """Does the target's SSH port answer from this machine? Resolves ssh_config aliases with `ssh -G`."""
+        host, port = self.a["host"], self.a["port"] or 22
+        try:
+            r = subprocess.run(["ssh", "-G", *self.common(), *(["-p", str(self.a["port"])] if self.a["port"] else []),
+                                host], capture_output=True, text=True, timeout=10)
+            conf = dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line)
+            host, port = conf.get("hostname", host), int(conf.get("port", port))
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
 
     # ---------- command building ----------
     def hosts(self) -> list[str]:
-        return [_split_host(j, self.user)[1] for j in self.a["jump_hosts"]] + [self.a["host"]]
+        """Every host that may ask for a password, in order: jump hosts, then the target."""
+        return [_split_host(j, self.jump_user)[1] for j in self.jumps()] + [self.a["host"]]
+
+    def accounts(self) -> list[str]:
+        """The credentials account for each entry of hosts(): the gateway's, then the host's."""
+        return [self.profile.jump_account] * len(self.jumps()) + [self.profile.account]
+
+    def login_plan(self) -> str:
+        """e.g. "2 passwords: ssh.swc.ucl.ac.uk (swc), then hpc-gw2 (swc)"."""
+        hops = [f"{h} ({a})" for h, a in zip(self.hosts(), self.accounts())]
+        return f"{len(hops)} password{'s' if len(hops) > 1 else ''}: " + ", then ".join(hops)
+
+    def check_credentials(self) -> None:
+        """credentials mode: make sure every account in the chain has a password, before any login."""
+        from . import credentials
+        try:
+            credentials.load()
+        except credentials.CredentialsError as e:
+            raise TransportError(f"not logging in to {self.profile.name!r}: {e}") from None
+        missing = [(h, a) for h, a in zip(self.hosts(), self.accounts()) if not credentials.has_password(a)]
+        if missing:
+            f = paths.credentials_file()
+            first_host = {}
+            for h, a in missing:
+                first_host.setdefault(a, h)
+            need = "\n".join(f"  [{a}]   # for {h}\n  password_command = \"...\"" for a, h in first_host.items())
+            raise TransportError(f"not logging in to {self.profile.name!r}: no password for "
+                                 + ", ".join(f"account [{a}] ({h})" for h, a in missing)
+                                 + f".\nAdd to {f} (mode 600), or run `code-on setup`:\n{need}")
 
     def common(self) -> list[str]:
         a, args = self.a, []
@@ -88,19 +158,19 @@ class SSH:
         return args
 
     def chain_args(self) -> list[str]:
-        jumps, chain = self.a["jump_hosts"], self.a["chain"]
-        if not jumps or chain == "direct":
+        jumps, chain = self.jumps(), self.a["chain"]
+        if not jumps:
             return []
         if chain in ("proxyjump", "auto"):
             specs = []
             for j in jumps:
-                u, h, p = _split_host(j, self.user)
+                u, h, p = _split_host(j, self.jump_user)
                 specs.append((f"{u}@" if u else "") + h + (f":{p}" if p else ""))
             return ["-J", ",".join(specs)]
         if chain == "proxycommand":
             if len(jumps) != 1:
                 raise TransportError("chain = proxycommand supports exactly one jump host")
-            u, h, p = _split_host(jumps[0], self.user)
+            u, h, p = _split_host(jumps[0], self.jump_user)
             inner = ["ssh"] + self.common() + (["-l", u] if u else []) + (["-p", p] if p else []) + [h, "nc", "%h", "%p"]
             return ["-o", "ProxyCommand=" + " ".join(shlex.quote(x) if x not in ("%h", "%p") else x for x in inner)]
         raise TransportError(f"unknown chain {chain!r}")
@@ -122,6 +192,7 @@ class SSH:
             helper.chmod(0o700)
             env.update(SSH_ASKPASS=str(helper), SSH_ASKPASS_REQUIRE="force",
                        CODE_ON_ASKPASS_PROFILE=self.profile.name, CODE_ON_ASKPASS_HOSTS=",".join(self.hosts()),
+                       CODE_ON_ASKPASS_ACCOUNTS=",".join(self.accounts()),
                        CODE_ON_ASKPASS_STATE=str(paths.state_dir()))
         return env
 
@@ -146,6 +217,7 @@ class SSH:
         if auth == "key" and not interactive:
             opts += ["-o", "BatchMode=yes"]
         if auth == "credentials":
+            self.check_credentials()  # no login attempt at all if a password is missing
             (paths.state_dir() / "askpass-attempts.json").unlink(missing_ok=True)
         cmd = self.base(*opts)
         kw = {} if interactive else {"stdin": subprocess.DEVNULL, "capture_output": True, "text": True}

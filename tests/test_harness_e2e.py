@@ -96,8 +96,9 @@ def test_harnesses_work_and_leave_no_footprint(world):
 
     r = run("fake", "claude", "-m", "qwen3-tiny", "-p", "Say hello", "--output-format", "text")
     assert "Hello from qwen3-tiny" in r.stdout, r.stdout + r.stderr
+    assert "Session ended" in r.stdout  # the model was stopped when claude exited (session.stop_on_exit)
 
-    r = run("fake", "opencode", "run", "Say hello", timeout=300)
+    r = run("fake", "opencode", "-m", "qwen3-tiny", "run", "Say hello", timeout=300)
     assert "Hello from qwen3-tiny" in r.stdout + r.stderr, r.stdout + r.stderr
 
     # The harnesses' requests went through the gateway with code-on's settings

@@ -27,26 +27,29 @@ def overhead_bytes(weights: int) -> int:
 
 
 def plan(weights: int, kv_per_token: int, total: int, free: int, *, mem_fraction: float,
-         max_context: int, min_context: int, model_max: int | None = None) -> dict:
+         max_context: int, min_context: int, model_max: int | None = None, agents: int = 1) -> dict:
     """Pick memory use and context for one GPU.
 
     Returns {"fits": bool, "context": int, "gpu_util": float, "reason": str}.
     `total`/`free` are bytes of GPU memory; vLLM's --gpu-memory-utilization is a share of total.
+    `agents` is how many agents may work at once: the KV cache holds a full context for each.
     """
+    agents = max(int(agents or 1), 1)
     budget = min(total * mem_fraction, free - 0.3 * GIB)
     room = budget - weights - overhead_bytes(weights)
     cap = min(max_context, model_max or max_context)
     if kv_per_token <= 0:
         ctx = cap if room > 0 else 0
     else:
-        ctx = int(room // kv_per_token) if room > 0 else 0
+        ctx = int(room // (kv_per_token * agents)) if room > 0 else 0
     ctx = min(ctx, cap)
     ctx -= ctx % 256
     if ctx < min_context:
-        need = weights + overhead_bytes(weights) + min_context * max(kv_per_token, 0)
+        need = weights + overhead_bytes(weights) + agents * min_context * max(kv_per_token, 0)
+        who = f" for each of {agents} agents" if agents > 1 else ""
         return {"fits": False, "context": max(ctx, 0), "gpu_util": 0.0,
-                "reason": f"needs {need / GIB:.1f} GiB for {min_context // 1024}k context, "
+                "reason": f"needs {need / GIB:.1f} GiB for {min_context // 1024}k context{who}, "
                           f"{max(budget, 0) / GIB:.1f} GiB available"}
-    used = weights + overhead_bytes(weights) + ctx * kv_per_token + 0.2 * GIB
+    used = weights + overhead_bytes(weights) + agents * ctx * kv_per_token + 0.2 * GIB
     util = min(round(used / total + 0.005, 2), round(budget / total, 2))
     return {"fits": True, "context": ctx, "gpu_util": util, "reason": ""}

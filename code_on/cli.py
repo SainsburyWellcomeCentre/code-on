@@ -49,6 +49,8 @@ USAGE = """[bold]code-on[/] [muted]— Claude Code and opencode on your own GPUs
   code-on engine install [PROFILE]  build the vLLM env on a target
   code-on up [PROFILE] -m MODEL   start a model without a harness
   code-on env                     export lines for other tools
+  code-on engine remove [PROFILE]   remove the engine env from a target
+  code-on uninstall [--target P]  remove code-on (and, with --target, its files on GPU hosts)
 """
 
 ACTIVE = ("queued", "starting", "loading", "switching", "ready")
@@ -76,11 +78,10 @@ def connect(profile: config.Profile, tr=None):
     if profile.kind == "local" or tr.alive():
         return tr
     a = profile["access"]
-    hops = len(a["jump_hosts"]) + 1 if a["chain"] != "direct" else 1
     if a["auth"] == "prompt":
-        ui.step(f"Logging in to [key]{profile.name}[/] ({hops} password prompt{'s' if hops > 1 else ''})")
+        ui.step(f"Logging in to [key]{profile.name}[/] {tr.via()} ({tr.login_plan()})")
     else:
-        ui.step(f"Connecting to [key]{profile.name}[/]")
+        ui.step(f"Connecting to [key]{profile.name}[/] {tr.via()}")
     try:
         tr.connect(interactive=True)
     except transport.TransportError as e:
@@ -288,7 +289,63 @@ def launch(args: list[str]) -> None:
         print(json.dumps({"argv": argv, "env": {k: v for k, v in env.items() if k not in os.environ or os.environ[k] != v}}))
         return
     sys.stdout.flush()
-    os.execvpe(argv[0], argv, env)
+    if not profile["session"]["stop_on_exit"]:
+        os.execvpe(argv[0], argv, env)  # the model stays up until idle_timeout_min or `code-on down`
+    raise typer.Exit(run_harness(profile, argv, env))
+
+
+def run_harness(profile: config.Profile, argv: list[str], env: dict) -> int:
+    """Run the harness as a child, then free the GPU if no other code-on session uses this gateway."""
+    import signal
+    daemon.register_client(profile.name)
+    child = subprocess.Popen(argv, env=env)
+
+    def forward(signum, _frame):
+        try:
+            child.send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+    old = {s: signal.signal(s, h) for s, h in ((signal.SIGINT, signal.SIG_IGN),  # Ctrl-C belongs to the harness
+                                               (signal.SIGTERM, forward), (signal.SIGHUP, forward))}
+    try:
+        code = child.wait()
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+        daemon.unregister_client()
+    try:
+        release(profile)
+    except Exception as e:  # never hide the harness's own exit code; the idle timeout is the backstop
+        mins = profile["session"]["idle_timeout_min"]
+        ui.warn(f"couldn't stop the model ({e}). It stops itself after {mins} min without requests, or run: code-on down")
+    return code
+
+
+def release(profile: config.Profile) -> None:
+    """End of a harness session: stop the model and gateway unless another session still uses them."""
+    others = daemon.live_clients(profile.name)
+    if others:
+        ui.info(f"[muted]Model left running for {len(others)} other code-on session{'s' if len(others) > 1 else ''}.[/]")
+        return
+    info = daemon.read_info()
+    if not info or info.get("profile") != profile.name:
+        return
+    st = daemon.call(info, "status", timeout=30)
+    if st.get("state") in ACTIVE and profile.kind != "local":
+        tr = transport.for_profile(profile)
+        if not tr.alive() and ui.is_tty():
+            try:
+                connect(profile, tr)  # prompt mode: the terminal is ours again, so the user can log in
+            except typer.Exit:
+                raise RuntimeError("the SSH connection was closed and logging in again failed") from None
+    what = f"cancelling job {st['job']}" if st.get("job") else "stopping the model"
+    with ui.console.status(f"Session ended: {what}", spinner="dots"):
+        warning = daemon.stop_daemon(info)
+    if warning:
+        ui.warn(warning)
+    elif st.get("state") in ACTIVE:
+        ui.ok(f"Session ended: {what.replace('cancelling', 'cancelled').replace('stopping', 'stopped')}, GPU freed")
 
 
 # ---------- commands ----------
@@ -424,14 +481,94 @@ def down(keep_gateway: bool = typer.Option(False, "--keep-gateway", help="Stop t
             ui.warn(warning)
     closed = []
     if not keep_gateway:  # then close SSH connections kept open by doctor or auth
-        for sock in paths.ssh_control_dir().glob("*.sock"):
-            r = subprocess.run(["ssh", "-o", f"ControlPath={sock}", "-O", "exit", "x"], capture_output=True)
-            if r.returncode == 0:
-                closed.append(sock.stem)
+        closed = _close_ssh_connections()
     if info:
         ui.ok("Stopped" + (" the model" if keep_gateway else ""))
     else:
         ui.info("[muted]Nothing running.[/]" + (f" Closed the connection to {', '.join(closed)}." if closed else ""))
+
+
+def _close_ssh_connections() -> list[str]:
+    closed = []
+    for sock in paths.ssh_control_dir().glob("*.sock"):
+        r = subprocess.run(["ssh", "-o", f"ControlPath={sock}", "-O", "exit", "x"], capture_output=True)
+        if r.returncode == 0:
+            closed.append(sock.stem)
+    return closed
+
+
+@app.command()
+def uninstall(target: list[str] = typer.Option([], "--target", metavar="PROFILE",
+                                               help="Also remove code-on's engine env, files and jobs on this "
+                                                    "profile's GPU host (may log in). Repeat it, or use 'all'."),
+              keep_config: bool = typer.Option(False, "--keep-config",
+                                               help="Keep settings, profiles and credentials, e.g. to reinstall."),
+              keep_program: bool = typer.Option(False, "--keep-program", help="Don't run `uv tool uninstall code-on`."),
+              dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be removed, then stop."),
+              yes: bool = typer.Option(False, "-y", "--yes", help="Don't ask for confirmation.")):
+    """Remove code-on cleanly: everything it created on this machine and, with --target, on GPU hosts."""
+    from . import uninstall as un
+    names = config.profile_names() if "all" in target else target
+    profiles = []
+    for n in names:
+        try:
+            profiles.append(config.load_profile(n))
+        except ConfigError as e:
+            fail(str(e))
+
+    # Look first, delete nothing yet. Targets come before local files: logging in needs the credentials.
+    plans, conns = {}, {}
+    for p in profiles:
+        try:
+            conns[p.name] = connect(p)
+            plans[p.name] = un.target(p, conns[p.name], apply=False)
+        except (RuntimeError, transport.TransportError) as e:
+            fail(f"can't check {p.name}: {e}")
+    items = un.local_paths(keep_config)
+    program = not keep_program and un.tool_install()
+
+    ui.console.print("[bold]code-on uninstall[/]" + ("  [muted](dry run)[/]" if dry_run else ""))
+    for p in profiles:
+        where = "this machine" if p.kind == "local" else " → ".join([*conns[p.name].jumps(), p["access"]["host"]])
+        ui.console.print(f"\n[accent]{p.name}[/] [muted]GPU host: {ui.redact(where)}[/]")
+        for line in plans[p.name] or ["nothing of code-on's there"]:
+            ui.info(f"  {line}")
+    ui.console.print("\n[accent]this machine[/]")
+    for line in un.describe_local(items) or ["nothing left"]:
+        ui.info(f"  {line}")
+    if program:
+        ui.info("  the code-on program  [muted]uv tool uninstall code-on[/]")
+    elif not keep_program:
+        ui.info("  [muted]the program wasn't installed with `uv tool`; remove it the way you installed it[/]")
+    ui.console.print("\n[muted]Not touched: your own claude and opencode config, model folders, and other envs in env_root.[/]")
+    others = [n for n in config.profile_names() if n not in {p.name for p in profiles}]
+    if others:
+        ui.console.print(f"[muted]Engine envs on {', '.join(others)} stay. Add --target NAME (or --target all) to remove them.[/]")
+    if dry_run:
+        return
+    if not yes and not typer.confirm("\nRemove all of this?"):
+        raise typer.Exit(1)
+
+    info = daemon.read_info()
+    if info:
+        with ui.console.status("Stopping the model and the gateway", spinner="dots"):
+            if (w := daemon.stop_daemon(info)):
+                ui.warn(w)
+    for p in profiles:
+        try:
+            for line in un.target(p, conns[p.name], apply=True):
+                ui.info(f"  [muted]{p.name}:[/] {line}")
+        except (RuntimeError, transport.TransportError) as e:
+            ui.warn(f"{p.name}: {e}. Nothing on this machine has been removed yet; fix it and run uninstall again.")
+            raise typer.Exit(1)
+    _close_ssh_connections()
+    un.remove_local(items)
+    ui.ok("Removed code-on's files from this machine" + (" (kept settings and credentials)" if keep_config else ""))
+    if program:
+        if un.remove_program():
+            ui.ok("Uninstalled the code-on program")
+        else:
+            ui.warn("couldn't run `uv tool uninstall code-on`; run it yourself")
 
 
 @app.command()
@@ -510,6 +647,8 @@ def profile_list():
             p = config.load_profile(n)
             a = p["access"]
             host = " → ".join([*a["jump_hosts"], a["host"]]) if p.kind != "local" else "this machine"
+            if p.kind != "local" and a["jump_hosts"] and a["route"] != "jump":
+                host += f"  [muted](route {a['route']})[/]"
             t.add_row("[accent]*[/]" if n == cfg["default_profile"] else "", n, p.kind, host)
         except ConfigError as e:
             t.add_row("", n, "[err]invalid[/]", str(e))
@@ -579,27 +718,42 @@ def profile_use(name: str):
 # ---------- engine ----------
 @engine_app.command("install")
 def engine_install(profile: Optional[str] = typer.Argument(None),
-                   gpu_type: Optional[str] = typer.Option(None, "--gpu-type", help="SLURM: build for this GPU type."),
-                   package: str = typer.Option("vllm", "--package", help="Package spec to install.")):
-    """Build the vLLM env on a target with uv, under the profile's env_root."""
+                   package: str = typer.Option("vllm", "--package", help="Package spec, e.g. vllm==0.28.0."),
+                   upgrade: bool = typer.Option(False, "--upgrade", help="Rebuild even if an env already works.")):
+    """Build your vLLM env on a target with uv, unless one is already there.
+
+    Goes in env_root if that folder exists (on hpc /ceph/python_envs/<username>), else in env_fallback
+    (~/python_envs). One env works on every GPU type, so this needs no GPU.
+    """
     from . import envbuild, targets
     p = get_profile(profile)
+    roots = p.env_roots()
     tr = connect(p)
-    env_root = p.expand(p["paths"]["env_root"])
-    cap = ""
-    if p["type"] == "slurm":
-        types = {g["gres"]: g for g in p.gpu_types()}
-        if not gpu_type or gpu_type not in types:
-            fail(f"pass --gpu-type, one of: {', '.join(types)}")
-        cap = types[gpu_type].get("compute_cap", "")
-    script = envbuild.script(env_root, cap, package, uv_module=p["target"]["uv_module"])
+    own = p["engine"]["vllm"]
+    if p["engine"]["name"] == "vllm" and own not in ("", "auto"):  # the profile uses a vLLM installed another way
+        path = p.expand(own)
+        r = tr.run(f"[ -x {envbuild.remote_path(path)} ] && echo ok")
+        if r.stdout.strip() != "ok":
+            fail(f"engine.vllm in the {p.name} profile points at {path}, which isn't there. "
+                 f'Fix the path, or set engine.vllm = "auto" to use code-on\'s own env.')
+        ui.ok(f"{p.name} uses the vLLM at {path} (engine.vllm); nothing to install")
+        ui.info(f'[muted]For code-on\'s own env instead, set engine.vllm = "auto" in the profile and run this again.[/]')
+        return
+    script = envbuild.script(roots[0], roots[-1], package, uv_module=p["target"]["uv_module"], upgrade=upgrade)
+    if not upgrade:  # a quick look first, so an existing env never costs a build or a SLURM job
+        cands = " ".join(envbuild.remote_path(f"{r}/{envbuild.LINK}/bin/vllm") for r in roots)
+        found = tr.run(f'for f in {cands}; do [ -x "$f" ] && {{ echo "$f"; break; }}; done; true').stdout.strip()
+        if found:
+            ui.ok(f"Engine already installed on {p.name}: {found}")
+            ui.info("[muted]Rebuild with: code-on engine install " + p.name + " --upgrade[/]")
+            return
     if p["type"] != "slurm":
-        ui.step(f"Installing {package} into {env_root} on {p.name}")
+        ui.step(f"Installing {package} on {p.name} (in {roots[0]} if it exists, else {roots[-1]})")
         r = tr.run("bash -s", input=script, timeout=3600)
         sys.stdout.write(ui.redact(r.stdout[-3000:]))
         if r.returncode != 0:
             fail(ui.redact(r.stderr.strip()[-2000:]))
-        ui.ok("Engine installed")
+        ui.ok("Engine ready")
         return
     t = targets.for_profile(p, tr)
     t.install()
@@ -623,10 +777,39 @@ def engine_install(profile: Optional[str] = typer.Argument(None),
         raise typer.Exit(130)
     tail = tr.run(f"tail -n 20 {shlex.quote(out)}").stdout
     sys.stdout.write(ui.redact(tail))
-    if "ready:" in tail or "installed:" in tail:
-        ui.ok("Engine installed")
+    if "vllm ready:" in tail:
+        ui.ok("Engine ready")
     else:
         fail("the install job didn't finish cleanly; see the output above")
+
+
+@engine_app.command("remove")
+def engine_remove(profile: Optional[str] = typer.Argument(None),
+                  dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be removed, then stop."),
+                  yes: bool = typer.Option(False, "-y", "--yes", help="Don't ask for confirmation.")):
+    """Remove the engine env code-on built on a target (code-on-vllm*, .code-on-uv). Nothing else."""
+    from . import uninstall as un
+    p = get_profile(profile)
+    tr = connect(p)
+    try:
+        lines = un.target(p, tr, apply=False, full=False)
+    except (RuntimeError, transport.TransportError) as e:
+        fail(str(e))
+    if not lines:
+        ui.info(f"[muted]No code-on engine env on {p.name}.[/]")
+        return
+    for line in lines:
+        ui.info(f"  {line}")
+    if dry_run:
+        return
+    info = daemon.read_info()
+    if info and info.get("profile") == p.name and daemon.call(info, "status").get("state") in ACTIVE:
+        fail("a model is running from this env. Run `code-on down` first.")
+    if not yes and not typer.confirm("Remove it?"):
+        raise typer.Exit(1)
+    for line in un.target(p, tr, apply=True, full=False):
+        ui.info(f"  {line}")
+    ui.ok(f"Engine env removed from {p.name}. `code-on engine install {p.name}` builds it again.")
 
 
 # ---------- entry ----------

@@ -161,3 +161,175 @@ def test_dry_run_launch_env(code_on, local_profile):
     r = code_on("fake", "opencode", "run", "x", env={"CODE_ON_DRY_RUN": "1"})
     out = json.loads(r.stdout.strip().splitlines()[-1])
     assert out["argv"][1:3] == ["-m", "code-on/qwen3-tiny"]
+
+
+# ---------- freeing the GPU when the session ends ----------
+FAKE_CLAUDE = """#!/usr/bin/env python3
+import os, sys, urllib.request, json
+req = urllib.request.Request(os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages", method="POST",
+    data=json.dumps({"model": "claude-x", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]}).encode(),
+    headers={"x-api-key": os.environ["ANTHROPIC_AUTH_TOKEN"], "content-type": "application/json"})
+print(urllib.request.urlopen(req, timeout=60).read().decode())
+sys.exit(7)
+"""
+
+
+def fake_claude(tmp_path):
+    b = tmp_path / "fakebin"
+    b.mkdir(exist_ok=True)
+    (b / "claude").write_text(FAKE_CLAUDE)
+    (b / "claude").chmod(0o755)
+    return {"PATH": f"{b}:{os.environ['PATH']}"}
+
+
+def test_model_stops_when_the_last_session_ends(code_on, local_profile, tmp_path):
+    r = code_on("fake", "claude", "-m", "qwen3-tiny", check=False, env=fake_claude(tmp_path))
+    assert "Hello from qwen3-tiny" in r.stdout
+    assert r.returncode == 7  # the harness's own exit code comes back
+    assert "Session ended" in r.stdout and "GPU freed" in r.stdout
+    assert not (code_on.home / "state" / "daemon.json").exists()  # gateway gone, model stopped
+
+
+def test_model_stays_up_while_another_session_uses_it(code_on, local_profile, tmp_path):
+    import subprocess
+    other = subprocess.Popen(["sleep", "60"])
+    try:
+        clients = code_on.home / "state" / "clients"
+        clients.mkdir(parents=True, exist_ok=True)
+        (clients / f"{other.pid}.json").write_text(json.dumps({"profile": "fake"}))
+        r = code_on("fake", "claude", "-m", "qwen3-tiny", check=False, env=fake_claude(tmp_path))
+        assert r.returncode == 7 and "left running for 1 other" in r.stdout
+        assert code_on.status()["state"] == "ready"
+    finally:
+        other.kill()
+
+
+def test_daemon_stops_model_when_sessions_vanish(tmp_path, models_dir):
+    """A terminal killed without cleanup: the gateway notices nobody is left and frees the GPU."""
+    import subprocess
+    from conftest import CodeOn, fake_engine_command, free_port
+    c = CodeOn(tmp_path / "home", free_port(), {"CODE_ON_CLIENT_POLL": "0.5", "CODE_ON_CLIENT_GRACE": "1"})
+    try:
+        c("setup", "--defaults")
+        c.write_profile("fake", f'''
+type = "local"
+[paths]
+model_dir = "{models_dir}"
+[engine]
+name = "custom"
+command = {fake_engine_command()}
+fixed_context = 32768
+''')
+        c("up", "fake", "-m", "qwen3-tiny")
+        gone = subprocess.Popen(["sleep", "30"])
+        clients = c.home / "state" / "clients"
+        clients.mkdir(parents=True, exist_ok=True)
+        (clients / f"{gone.pid}.json").write_text(json.dumps({"profile": "fake"}))
+        time.sleep(1.5)  # the daemon sees the session
+        gone.kill()
+        gone.wait()
+        for _ in range(40):
+            if not (c.home / "state" / "daemon.json").exists():
+                break
+            time.sleep(0.25)
+        assert not (c.home / "state" / "daemon.json").exists()
+    finally:
+        c.down()
+
+
+def test_without_any_session_the_model_waits_for_idle_timeout(code_on, local_profile):
+    """`code-on up` with no harness never registered a session, so only idle_timeout_min stops it."""
+    code_on("up", "fake", "-m", "qwen3-tiny")
+    time.sleep(1)
+    assert code_on.status()["state"] == "ready"
+
+
+def test_engine_install_does_nothing_when_an_env_is_there(code_on, local_profile, tmp_path):
+    env = tmp_path / "fast" / "code-on-vllm-20261112-0000" / "bin"
+    env.mkdir(parents=True)
+    (env / "vllm").write_text("#!/bin/sh\n")
+    (env / "vllm").chmod(0o755)
+    (tmp_path / "fast" / "code-on-vllm").symlink_to("code-on-vllm-20261112-0000")
+    code_on.write_profile("box", f'type = "local"\n[paths]\nenv_root = "{tmp_path}/fast"\nenv_fallback = "{tmp_path}/home-envs"\n')
+    r = code_on("engine", "install", "box")
+    assert "already installed" in r.stdout and "--upgrade" in r.stdout
+    assert not (tmp_path / "home-envs").exists()
+
+
+# ---------- uninstall ----------
+def _fake_env(root):
+    b = root / "code-on-vllm-20261112-0000" / "bin"
+    b.mkdir(parents=True)
+    (b / "vllm").write_text("#!/bin/sh\n")
+    (b / "vllm").chmod(0o755)
+    (root / "code-on-vllm").symlink_to("code-on-vllm-20261112-0000")
+    (root / ".code-on-uv" / "cache").mkdir(parents=True)
+
+
+def test_uninstall_removes_only_what_code_on_made(code_on, local_profile, tmp_path):
+    fast, fallback, run = tmp_path / "fast", tmp_path / "home-envs", tmp_path / "run"
+    _fake_env(fast)
+    (fast / "my-own-env" / "bin").mkdir(parents=True)          # the user's other env: must survive
+    (fast / "code-on").mkdir()                                  # a name that only looks similar: must survive
+    run.mkdir()
+    (run / "watchdog.py").write_text("")
+    code_on.write_profile("box", f'type = "local"\n[paths]\nenv_root = "{fast}"\nenv_fallback = "{fallback}"\n'
+                                 f'run_dir = "{run}"\n')
+    code_on("up", "fake", "-m", "qwen3-tiny")                   # a running model gets stopped first
+
+    r = code_on("uninstall", "--target", "box", "--keep-program", "--dry-run")
+    assert "would remove" in r.stdout and "code-on-vllm" in r.stdout and "Not touched" in r.stdout
+    assert (fast / "code-on-vllm").exists() and (code_on.home / "config").exists()  # dry run changed nothing
+
+    r = code_on("uninstall", "--target", "box", "--keep-program", "-y")
+    assert "Removed code-on's files" in r.stdout, r.stdout + r.stderr
+    assert not (fast / "code-on-vllm").exists() and not (fast / "code-on-vllm-20261112-0000").exists()
+    assert not (fast / ".code-on-uv").exists() and not run.exists()
+    assert (fast / "my-own-env").is_dir() and (fast / "code-on").is_dir() and fast.is_dir()
+    assert not code_on.home.exists()                            # config, state and data all gone
+
+
+def test_uninstall_keep_config(code_on, local_profile):
+    code_on("uninstall", "--keep-config", "--keep-program", "-y")
+    assert (code_on.home / "config" / "profiles" / "fake.toml").exists()
+    assert not (code_on.home / "state").exists()
+
+
+def test_engine_remove_leaves_everything_else(code_on, local_profile, tmp_path):
+    fast, run = tmp_path / "fast", tmp_path / "run"
+    _fake_env(fast)
+    run.mkdir()
+    code_on.write_profile("box", f'type = "local"\n[paths]\nenv_root = "{fast}"\nenv_fallback = "{tmp_path}/fb"\n'
+                                 f'run_dir = "{run}"\n')
+    r = code_on("engine", "remove", "box", "-y")
+    assert "Engine env removed" in r.stdout
+    assert not (fast / "code-on-vllm").exists() and run.is_dir() and (code_on.home / "config").exists()
+    assert "No code-on engine env" in code_on("engine", "remove", "box", "-y").stdout
+
+
+# ---------- using a vLLM that's already installed (engine.vllm) ----------
+def test_engine_install_skips_when_engine_vllm_points_at_an_existing_vllm(code_on, local_profile, tmp_path):
+    exe = tmp_path / "existing" / "vllm"
+    exe.parent.mkdir()
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    code_on.write_profile("box", f'type = "local"\n[paths]\nenv_root = "{tmp_path}/fast"\n'
+                                 f'env_fallback = "{tmp_path}/fb"\n[engine]\nvllm = "{exe}"\n')
+    r = code_on("engine", "install", "box")
+    assert "nothing to install" in r.stdout and str(exe) in r.stdout
+    assert not (tmp_path / "fb").exists()                       # no second copy built
+    assert f"{exe} (engine.vllm)" in code_on("doctor", "box", check=False).stdout
+    exe.unlink()
+    r = code_on("engine", "install", "box", check=False)
+    assert r.returncode != 0 and "isn't there" in r.stderr
+
+
+def test_setup_defaults_never_adopts_a_vllm_by_itself(code_on, tmp_path):
+    b = tmp_path / "bin-with-vllm"
+    b.mkdir()
+    (b / "vllm").write_text("#!/bin/sh\n")
+    (b / "vllm").chmod(0o755)
+    code_on("setup", "--defaults", env={"PATH": f"{b}:{os.environ['PATH']}"})
+    import tomllib
+    prof = tomllib.loads((code_on.profiles / "workstation.toml").read_text())
+    assert prof.get("engine", {}).get("vllm", "auto") == "auto"

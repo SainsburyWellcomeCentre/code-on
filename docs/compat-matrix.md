@@ -6,15 +6,13 @@ Phase 0 results. Last updated 2026-11-11. Test scripts are in `tests/phase0/`.
 
 - Workstation, vLLM 0.28.0, bound to `127.0.0.1` with an API key.
 - `--gpu-memory-utilization 0.14 --max-model-len 32768 --max-num-seqs 2`, 4 CPU cores, `nice`d.
-- About 10 GB of VRAM per engine, one engine at a time. Both engines were stopped after testing.
+- One engine at a time, within the PLAN §9 VRAM budget. Both engines were stopped after testing.
 - Harnesses: Claude Code 2.1.314, Codex 0.166.0, opencode 1.18.29. They were pointed straight at vLLM, with no gateway.
 
 | Served name | Model | Weights | vLLM parsers |
 |---|---|---|---|
 | `qwen3-1.7b` | `Qwen/Qwen3-1.7B` | 4.06 GB | `--tool-call-parser hermes --reasoning-parser qwen3` |
 | `qwen2.5-1.5b` | `Qwen/Qwen2.5-1.5B-Instruct` | 3.09 GB | `--tool-call-parser hermes` |
-
-Both are stored in `/mnt/ssd01/ai/models`.
 
 ## API dialects
 
@@ -46,7 +44,7 @@ All requests from the harnesses returned HTTP 200 once the Claude Code limit bel
 
 ## Qwen3-4B harness comparison (2026-11-11)
 
-Setup: `Qwen/Qwen3-4B` (8.04 GB, bf16), served as `qwen3-4b` by vLLM 0.28.0 with `--gpu-memory-utilization 0.20` (about 15 GB, a one-off exception approved in PLAN §10), `--max-model-len 32768 --max-num-seqs 2 --enable-prefix-caching`, `hermes` tool parser and `qwen3` reasoning parser, 4 cores, `nice`d. At 0.14, vLLM only had room for 10,352 tokens of context. The engine took about 20 s to become healthy, with 42,768 tokens of KV cache.
+Setup: `Qwen/Qwen3-4B` (8.04 GB, bf16), served as `qwen3-4b` by vLLM 0.28.0 with `--gpu-memory-utilization 0.20` (a one-off exception approved in PLAN §10), `--max-model-len 32768 --max-num-seqs 2 --enable-prefix-caching`, `hermes` tool parser and `qwen3` reasoning parser, 4 cores, `nice`d. At 0.14, vLLM only had room for 10,352 tokens of context. The engine took about 20 s to become healthy, with 42,768 tokens of KV cache.
 
 Task: the toy repo with one failing test (`tests/phase0/toy`), using the same prompt and a fresh copy for each run, with a 600 s cap. Permissions: Claude Code `acceptEdits` plus `Bash(python3:*)`; opencode edits allowed and only `python3 *` allowed in the shell.
 
@@ -128,11 +126,11 @@ All through code-on itself (gateway, watchdog, harness adapters), on the worksta
 
 | Check | Result |
 |---|---|
-| vLLM 0.28 via code-on, `Qwen3-1.7B` at 0.14 GPU memory (~9.3 GB), 4 cores, `nice`d | Ready in 30 s, 32k context. API key reaches vLLM through `VLLM_API_KEY` (401 without it, not on the command line) |
+| vLLM 0.28 via code-on, `Qwen3-1.7B` at 0.14 GPU memory, 4 cores, `nice`d | Ready in 30 s, 32k context. API key reaches vLLM through `VLLM_API_KEY` (401 without it, not on the command line) |
 | Anthropic `/v1/messages` with a tool, through the gateway | `tool_use` returned, `max_tokens: 32000` clamped |
 | `claude -p` and `opencode run` through code-on | Both answer |
 | Switch `Qwen3-1.7B` → `Qwen2.5-1.5B-Instruct` mid-session | Request held ~25 s during the swap, then answered by the new model |
-| `code-on down` | Engine stopped, GPU back to the desktop's ~1 GB |
+| `code-on down` | Engine stopped, its GPU memory released |
 | In-session switching in Claude Code (`--model`, the same path as `/model`, and the `/switch` command) | Both switch the backend; checked against the fake engine with `claude -p` |
 | In-session switching in opencode (asking for another listed model) | Switches the backend (gateway test) |
 | No-footprint check with a fresh `HOME` | Only code-on's folders change, plus npm's shared download cache (`~/.npm/_cacache`, written when opencode fetches its provider package). The real opencode folders are unchanged |
