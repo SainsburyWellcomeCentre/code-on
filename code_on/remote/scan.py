@@ -19,7 +19,8 @@ def slim(cfg):
         out["text_config"] = slim(cfg["text_config"])
     if "quantization_config" in out:
         q = out["quantization_config"]
-        out["quantization_config"] = {"quant_method": q.get("quant_method")} if isinstance(q, dict) else {}
+        out["quantization_config"] = ({k: q.get(k) for k in ("quant_method", "quant_algo", "format") if q.get(k)}
+                                      if isinstance(q, dict) else {})
     if "vision_config" in out:
         out["vision_config"] = True
     return out

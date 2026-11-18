@@ -49,12 +49,19 @@ def free_port(host, prefer=None):
     raise RuntimeError("no free port")
 
 
-def gpu_info():
+def gpu_info(count=1):
+    """The first `count` visible GPUs as one: the smallest total and the least free memory among them.
+    SLURM limits the visible GPUs to the job's own."""
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total,memory.free,compute_cap",
                               "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20).stdout
-        t, f, cap = [p.strip() for p in out.strip().splitlines()[0].split(",")]
-        return {"total": int(float(t)) * 1024 * 1024, "free": int(float(f)) * 1024 * 1024, "compute_cap": cap}
+        rows = [[p.strip() for p in line.split(",")] for line in out.strip().splitlines() if line.strip()]
+        rows = rows[:max(int(count or 1), 1)]
+        if not rows or len(rows) < count:
+            return None
+        return {"total": min(int(float(r[0])) for r in rows) * 1024 * 1024,
+                "free": min(int(float(r[1])) for r in rows) * 1024 * 1024, "compute_cap": rows[0][2],
+                "count": len(rows)}
     except Exception:
         return None
 
@@ -165,13 +172,17 @@ class Watchdog:
 
     def start_engine(self, model, engine):
         f = self.spec["fit"]
-        gpu = gpu_info()
+        n = int(f.get("gpus") or 1)
+        gpu = gpu_info(n)
+        if n > 1 and not gpu and not f.get("fixed_context"):
+            raise RuntimeError("the job should have %d GPUs, but nvidia-smi shows fewer" % n)
         if f.get("fixed_context") or not gpu:
             ctx, util = f.get("fixed_context") or f["max_context"], f.get("fixed_gpu_util") or 0.0
         else:
             p = fit.plan(model["weights_bytes"], model["kv_per_token"], gpu["total"], gpu["free"],
                          mem_fraction=f["mem_fraction"], max_context=f["max_context"],
-                         min_context=f["min_context"], model_max=model.get("model_max"), agents=f.get("agents", 1))
+                         min_context=f["min_context"], model_max=model.get("model_max"), agents=f.get("agents", 1),
+                         gpus=n, shards=max(1, min(n, model.get("kv_heads") or n)))
             if not p["fits"]:
                 raise RuntimeError("%s doesn't fit this GPU: %s" % (model["name"], p["reason"]))
             ctx, util = p["context"], p["gpu_util"]

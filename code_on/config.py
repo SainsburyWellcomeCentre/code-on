@@ -22,6 +22,12 @@ ROUTES = ("auto", "jump", "direct")
 # credentials_file: empty means the default, ~/.local/share/code-on/credentials.toml
 DEFAULT_CONFIG = {"default_profile": "hpc", "gateway_port": 4000, "default_auth": "prompt", "credentials_file": ""}
 
+# Fair-use ceilings no profile can raise. A job uses at most HARD_MAX_GPUS GPUs (default limit 2), and
+# a model's weights can't exceed HARD_MAX_WEIGHTS_GB (default limit 130): bigger models (Kimi, GLM-5,
+# DeepSeek, Qwen3-Coder-480B) need most of a shared node and are refused on SLURM.
+HARD_MAX_GPUS = 4
+HARD_MAX_WEIGHTS_GB = 160
+
 # Built-in defaults for every profile; a profile file only needs what differs.
 BASE_PROFILE: dict[str, Any] = {
     "type": "local",
@@ -37,8 +43,8 @@ BASE_PROFILE: dict[str, Any] = {
     "slurm": {"partition": "auto", "walltime": "3-00:00:00", "cpus": 8, "mem_gb": 64, "lowp": False,
               "extra_sbatch": [], "gpu_types": [], "min_compute_cap": 8.0,
               "cpu_partitions": ["cpu", "cpu_backfill"]},
-    "limits": {"max_gpus": 1, "max_cpus": 8, "max_mem_gb": 64, "max_gpu_mem_fraction": 0.92,
-               "max_walltime": "3-00:00:00"},
+    "limits": {"max_gpus": 2, "max_cpus": 32, "max_mem_gb": 256, "max_gpu_mem_fraction": 0.92,
+               "max_walltime": "3-00:00:00", "max_agents": 4, "max_weights_gb": 130},
 }
 
 # Text of the profiles written by `code-on setup`, with comments for hand editing.
@@ -69,27 +75,31 @@ uv_module = "uv"             # `module load` this for uv; code-on downloads uv i
 idle_timeout_min = 30        # the job cancels itself after this long without requests
 stop_on_exit = true          # cancel the job when your last claude/opencode session ends
 max_context = 65536
-agents = 1                   # agents working at once; each gets the full context, so more needs a bigger GPU
+agents = 1                   # agents working at once (at most limits.max_agents); each gets a full context
 
 [slurm]
 partition = "auto"           # auto picks the least capable GPU that fits (see tier below)
 walltime = "3-00:00:00"      # job length; can't exceed limits.max_walltime
-cpus = 8
-mem_gb = 64
+cpus = 8                     # per GPU; a 2-GPU job asks for twice this (up to limits.max_cpus)
+mem_gb = 64                  # per GPU, and at least the model's size plus 16 GB (up to limits.max_mem_gb)
 lowp = false                 # allow the preemptible gpu_lowp partition
 min_compute_cap = 8.0        # skip older GPUs (no bf16, weak vLLM support)
 cpu_partitions = ["cpu", "cpu_backfill"]   # for install and pull jobs; SLURM uses whichever can start first
 
 [limits]
-max_gpus = 1
-max_cpus = 8
-max_mem_gb = 64
+max_gpus = 2                 # GPUs one job may use (tensor parallel); 4 at most, only if you really need it
+max_weights_gb = 130         # refuse bigger models; they'd take over a shared node (160 at most)
+max_cpus = 32
+max_mem_gb = 256
 max_walltime = "3-00:00:00"  # fair use: raise it here only if you really need longer jobs
+max_agents = 4               # fair use: session.agents can't go above this
 
-# GPU types the picker may request. It takes the lowest tier that fits, then the smallest VRAM,
-# so scarce high-end cards (a100, h100, h200) are used only when a model needs them.
+# GPU types the picker may request. It takes the fewest GPUs that fit, then the lowest tier, then
+# the smallest VRAM, so scarce high-end cards (a100, h100, h200) are used only when a model needs them.
+# max_per_node: the most GPUs of this type on one node (a multi-GPU job must fit on one node).
 [[slurm.gpu_types]]
 gres = "nvidia_geforce_rtx_2080"
+max_per_node = 1
 tier = 1
 vram_gb = 8
 compute_cap = "7.5"
@@ -97,6 +107,7 @@ partitions = ["gpu"]
 
 [[slurm.gpu_types]]
 gres = "quadro_rtx_5000"
+max_per_node = 2
 tier = 1
 vram_gb = 16
 compute_cap = "7.5"
@@ -104,6 +115,7 @@ partitions = ["gpu"]
 
 [[slurm.gpu_types]]
 gres = "nvidia_rtx_4000_ada_generation"
+max_per_node = 1
 tier = 1
 vram_gb = 20
 compute_cap = "8.9"
@@ -111,6 +123,7 @@ partitions = ["gpu"]
 
 [[slurm.gpu_types]]
 gres = "a4500"
+max_per_node = 3
 tier = 1
 vram_gb = 20
 compute_cap = "8.6"
@@ -118,6 +131,7 @@ partitions = ["gpu"]
 
 [[slurm.gpu_types]]
 gres = "a100"
+max_per_node = 4
 tier = 3
 vram_gb = 40
 compute_cap = "8.0"
@@ -125,6 +139,7 @@ partitions = ["gpu", "a100"]
 
 [[slurm.gpu_types]]
 gres = "l40s"
+max_per_node = 8
 tier = 2
 vram_gb = 48
 compute_cap = "8.9"
@@ -132,6 +147,7 @@ partitions = ["gpu", "gpu_lowp"]
 
 [[slurm.gpu_types]]
 gres = "h100"
+max_per_node = 8
 tier = 4
 vram_gb = 80
 compute_cap = "9.0"
@@ -139,6 +155,7 @@ partitions = ["gpu_lowp"]
 
 [[slurm.gpu_types]]
 gres = "h200"
+max_per_node = 8
 tier = 4
 vram_gb = 141
 compute_cap = "9.0"
@@ -302,7 +319,17 @@ class Profile:
         return s.replace("{username}", self.username or "$USER")
 
     def gpu_types(self) -> list[dict]:
-        return self.data["slurm"].get("gpu_types") or []
+        """The profile's GPU types. Keys an older profile lacks (e.g. max_per_node) come from the shipped
+        hpc profile when the gres matches, else safe defaults (one GPU per node)."""
+        shipped = shipped_gpu_types()
+        out = []
+        for g in self.data["slurm"].get("gpu_types") or []:
+            out.append({"max_per_node": 1, **shipped.get(g.get("gres"), {}), **g})
+        return out
+
+
+def shipped_gpu_types() -> dict[str, dict]:
+    return {g["gres"]: g for g in tomllib.loads(HPC_PROFILE.replace("{username}", "u"))["slurm"]["gpu_types"]}
 
 
 def validate(p: Profile) -> list[str]:
@@ -339,8 +366,22 @@ def validate(p: Profile) -> list[str]:
     cp = s["cpu_partitions"]
     if not isinstance(cp, list) or not cp or not all(isinstance(x, str) and x.strip() and "," not in x for x in cp):
         errs.append('slurm.cpu_partitions must be a list of partition names, e.g. ["cpu", "cpu_backfill"]')
-    if not isinstance(d["session"]["agents"], int) or d["session"]["agents"] < 1:
+    ag, cap = d["session"]["agents"], lim["max_agents"]
+    if not isinstance(ag, int) or ag < 1:
         errs.append("session.agents must be a whole number, 1 or more")
+    elif not isinstance(cap, int) or cap < 1:
+        errs.append("limits.max_agents must be a whole number, 1 or more")
+    elif ag > cap:
+        errs.append(f"session.agents ({ag}) is over limits.max_agents ({cap}); each agent reserves a full context "
+                    "on the GPU, so more agents push the job onto scarcer cards")
+    mg = lim["max_gpus"]
+    if not isinstance(mg, int) or not 1 <= mg <= HARD_MAX_GPUS:
+        errs.append(f"limits.max_gpus must be 1 to {HARD_MAX_GPUS} (got {mg!r}); code-on never asks for more "
+                    f"than {HARD_MAX_GPUS} GPUs for one session")
+    mw = lim["max_weights_gb"]
+    if not isinstance(mw, (int, float)) or not 0 < mw <= HARD_MAX_WEIGHTS_GB:
+        errs.append(f"limits.max_weights_gb must be above 0 and at most {HARD_MAX_WEIGHTS_GB} (got {mw!r}); "
+                    "larger models would take over a shared node")
     if not 0 < lim["max_gpu_mem_fraction"] <= 1:
         errs.append("limits.max_gpu_mem_fraction must be between 0 and 1")
     return errs

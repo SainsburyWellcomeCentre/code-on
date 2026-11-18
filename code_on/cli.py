@@ -113,7 +113,7 @@ def model_table(profile: config.Profile, rows, current: str | None = None, numbe
     for i, (m, f) in enumerate(rows, 1):
         mark = "[ok]● running[/]" if current == m.name else ""
         if f["fits"]:
-            where = f" [muted]{f['gpu_type']}[/]" if f.get("gpu_type") else ""
+            where = f" [muted]{models.gpu_label(f)}[/]" if f.get("gpu_type") else ""
             ctx = ui.human_tokens(f["context"]) + where
         else:
             ctx = "[muted]doesn't fit[/]"
@@ -403,18 +403,23 @@ def models_cmd(profile: Optional[str] = typer.Argument(None),
 def pull(first: str = typer.Argument(..., metavar="[PROFILE] REPO"),
          second: Optional[str] = typer.Argument(None, hidden=True),
          revision: str = typer.Option("main", "--revision", help="Branch, tag or commit on the Hub."),
-         force: bool = typer.Option(False, "--force", help="Download even if it doesn't fit this profile's GPUs."),
-         no_check: bool = typer.Option(False, "--no-check", help="Skip asking the Hub for sizes and the fit check."),
+         force: bool = typer.Option(False, "--force", help="Download even if it doesn't fit (not on SLURM profiles)."),
+         no_check: bool = typer.Option(False, "--no-check", help="Skip the Hub size and fit check (not on SLURM profiles)."),
          dry_run: bool = typer.Option(False, "--dry-run", help="Show the plan, then stop."),
          yes: bool = typer.Option(False, "-y", "--yes", help="Don't ask for confirmation.")):
     """Download a model from the Hugging Face Hub into a profile's model folder.
 
     Checks first, from this machine, that the repo has safetensors weights and that the model fits
-    the profile's GPU. On SLURM the download runs as a short CPU job.
+    the profile's GPU. On SLURM the download runs as a short CPU job, and the check can't be skipped:
+    a shared cluster gets only models that run on one of its GPUs.
     """
     from . import envbuild, pull as pl, targets
     pname, rtext = (first, second) if second else (None, first)
     p = get_profile(pname)
+    if p["type"] == "slurm" and (force or no_check):
+        fail(f"{'--force' if force else '--no-check'} isn't allowed for {p.name}: on a shared cluster code-on only "
+             "downloads models it has checked will run on one of the profile's GPUs. If the Hub check fails, "
+             "set HF_TOKEN here for gated models or check the network.")
     try:
         repo = pl.parse_repo(rtext)
     except pl.PullError as e:
@@ -449,7 +454,8 @@ def pull(first: str = typer.Argument(..., metavar="[PROFILE] REPO"),
         gpus = [{**g, "free": g["total"]} for g in data["gpus"]]  # whether it fits the card, not what's free now
         fit = models.fit_for(p, m, gpus)
         if not fit["fits"] and not force:
-            fail(f"{repo} doesn't fit {p.name}: {fit['reason']}. Pass --force to download it anyway.")
+            fail(f"{repo} doesn't fit {p.name}: {fit['reason']}."
+                 + ("" if p["type"] == "slurm" else " Pass --force to download it anyway."))
 
     r = tr.run(pl.probe(model_dir), timeout=60).stdout.split()
     if not r or r[0] != "exists":
@@ -468,7 +474,7 @@ def pull(first: str = typer.Argument(..., metavar="[PROFILE] REPO"),
     if free:
         t.add_row("free space", ui.human_bytes(free))
     if fit:
-        gpu = f" on {fit['gpu_type']}" if fit.get("gpu_type") else ""
+        gpu = f" on {models.gpu_label(fit)}" if fit.get("gpu_type") else ""
         t.add_row("fit", (f"[ok]fits[/]{gpu}, up to {ui.human_tokens(fit['context'])} context" if fit["fits"]
                           else f"[warn]doesn't fit[/] ({fit['reason']})"))
     t.add_row("runs", where)
@@ -609,7 +615,7 @@ def status():
     if st.get("model"):
         t.add_row("model", f"{st['model']} [muted]as {st['served_name']}[/]")
     if st.get("host"):
-        t.add_row("host", st["host"] + (f" [muted]job {st['job']}, {st.get('gpu_type')}[/]" if st.get("job") else ""))
+        t.add_row("host", st["host"] + (f" [muted]job {st['job']}, {models.gpu_label(st)}[/]" if st.get("job") else ""))
     if st.get("context"):
         util = f", gpu util {st['gpu_util']}" if st.get("gpu_util") else ""
         t.add_row("context", f"{ui.human_tokens(st['context'])} [muted](max output {ui.human_tokens(st['max_output'])}{util})[/]")

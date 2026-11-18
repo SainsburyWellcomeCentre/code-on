@@ -86,7 +86,7 @@ class Manager:
                 "state": self.state.get("state"), "detail": self.state.get("detail"), "error": self.state.get("error"),
                 "host": self.state.get("host"), "port": self.state.get("port"), "context": self.context,
                 "gpu_util": self.state.get("gpu_util"), "job": self.info.get("job"),
-                "gpu_type": self.info.get("gpu_type"), "partition": self.info.get("partition"),
+                "gpu_type": self.info.get("gpu_type"), "gpus": self.info.get("gpus", 1), "partition": self.info.get("partition"),
                 "max_output": self.max_output, "stats": self.stats, "started_at": self.started_at,
                 "last_activity": self.state.get("last_activity"), "start": self.state.get("start")}
 
@@ -121,10 +121,10 @@ class Manager:
     def fit(self, m: models.Model) -> dict:
         return models.fit_for(self.profile, m, self.gpus)
 
-    def watchdog_fit(self) -> dict:
+    def watchdog_fit(self, gpus: int = 1) -> dict:
         s, lim = self.profile["session"], self.profile["limits"]
         f = {"mem_fraction": lim["max_gpu_mem_fraction"], "max_context": s["max_context"], "min_context": s["min_context"],
-             "agents": s["agents"]}
+             "agents": s["agents"], "gpus": gpus}
         e = self.profile["engine"]
         if e.get("fixed_context"):
             f["fixed_context"] = e["fixed_context"]
@@ -145,7 +145,8 @@ class Manager:
             self.stats = {k: 0 for k in self.stats}
             self.started_at = time.time()
             self.state = {"state": "starting", "detail": "launching"}
-            spec = {"engine": engines.spec(self.profile, m), "model": m.watchdog_model(), "fit": self.watchdog_fit(),
+            n = int(f.get("gpus") or 1)
+            spec = {"engine": engines.spec(self.profile, m, n), "model": m.watchdog_model(), "fit": self.watchdog_fit(n),
                     "idle_timeout_min": self.profile["session"]["idle_timeout_min"], "bind": self.target.bind}
             self.info = await asyncio.to_thread(self.target.start, self.session, spec, self.api_key, gpu=f)
             self.set_state(state="queued" if self.info.get("job") else "starting")
@@ -180,7 +181,8 @@ class Manager:
             f = self.fit(m)
             if not f["fits"] and not self.profile["engine"].get("fixed_context"):
                 raise ValueError(f"{m.name} doesn't fit: {f['reason']}")
-            same_gpu = self.profile["type"] != "slurm" or f.get("gpu_type") == self.info.get("gpu_type") \
+            same_gpu = self.profile["type"] != "slurm" or (
+                f.get("gpu_type") == self.info.get("gpu_type") and f.get("gpus", 1) == self.info.get("gpus", 1)) \
                 or self._fits_current_gpu(m)
             if not same_gpu:
                 log.info("switch needs another GPU type (%s); resubmitting", f.get("gpu_type"))
@@ -193,7 +195,7 @@ class Manager:
             self.set_state(state="switching", detail=f"{prev.name if prev else '?'} → {m.name}", error=None)
             await asyncio.to_thread(self.target.send, self.session,
                                     {"action": "switch", "model": m.watchdog_model(),
-                                     "engine": engines.spec(self.profile, m)})
+                                     "engine": engines.spec(self.profile, m, int(self.info.get("gpus") or 1))})
             models.remember(self.profile.name, m.name)
             self._spawn_monitor()
             return self.snapshot()
@@ -203,11 +205,15 @@ class Manager:
         if not cur:
             return False
         from . import fit as fitm
+        n = int(self.info.get("gpus") or 1)
+        if not fitm.tp_ok(m.config, n) or models.over_size_cap(self.profile, m):
+            return False
         total = int(cur["vram_gb"] * 1e9)
         s = self.profile["session"]
         return fitm.plan(m.weights_bytes, m.kv_per_token, total, total,
                          mem_fraction=self.profile["limits"]["max_gpu_mem_fraction"], max_context=s["max_context"],
-                         min_context=s["min_context"], model_max=m.model_max)["fits"]
+                         min_context=s["min_context"], model_max=m.model_max, agents=s["agents"], gpus=n,
+                         shards=fitm.kv_shards(m.config, n))["fits"]
 
     async def stop(self) -> None:
         if self.task:

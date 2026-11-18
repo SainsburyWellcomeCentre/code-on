@@ -9,7 +9,7 @@ from .config import Profile
 from .models import Model
 
 
-def spec(profile: Profile, model: Model) -> dict:
+def spec(profile: Profile, model: Model, gpus: int = 1) -> dict:
     e = profile["engine"]
     roots = profile.env_roots()  # env_root, then env_fallback
     env_root = roots[0]
@@ -23,6 +23,8 @@ def spec(profile: Profile, model: Model) -> dict:
             "--max-model-len", "{max_model_len}", "--gpu-memory-utilization", "{gpu_util}",
             "--max-num-seqs", str(max(4, profile["session"]["agents"] * 2)), "--enable-prefix-caching",
             "--enable-auto-tool-choice", "--tool-call-parser", fam["tool_parser"]]
+    if gpus > 1:
+        argv += ["--tensor-parallel-size", str(gpus)]
     if fam.get("reasoning_parser"):
         argv += ["--reasoning-parser", fam["reasoning_parser"]]
     argv += list(e["extra_args"])

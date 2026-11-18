@@ -311,3 +311,9 @@ def test_pull_is_in_the_usage_text():
     r = subprocess.run([sys.executable, "-m", "code_on", "--help"], capture_output=True, text=True,
                        env={**os.environ, "COLUMNS": "120"})
     assert "code-on pull" in r.stdout
+
+
+def test_pull_on_slurm_cant_skip_the_check(code_on, box):
+    for flag in ("--force", "--no-check"):
+        r = code_on("pull", "hpc", "Org/Tiny-Chat", "-y", flag, check=False, env=box["env"])
+        assert r.returncode != 0 and f"{flag} isn't allowed for hpc" in r.stderr, r.stderr

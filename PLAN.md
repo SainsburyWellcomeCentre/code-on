@@ -56,14 +56,41 @@ Added 2026-11-12 (fourth pass, first real HPC job):
 - **Claude Code `/model` shows model names.** It used to show "code-on" (the alias in every model variable). Now `ANTHROPIC_MODEL`/`ANTHROPIC_DEFAULT_MODEL` are the running model's id, and a `modelPicker` (via `--settings`, Claude Code 2.1.3xx) lists the models that fit, by name, with context, hiding the Claude lineup. Gateway model discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`) was looked at and rejected: it keeps only ids containing "claude" or "anthropic". Checked with a real claude in a scratch home: no "code-on" in the picker, and no "model isn't recognized" warning once the context limit is set. opencode's alias entry is now labelled "current model".
 - The "no models found" error now suggests `code-on pull <profile> <org/name>` when the model folder is set but empty.
 
+Added 2026-11-12 (fifth pass, fair-use limits from `sinfo`):
+- **Plain-words "doesn't fit".** `models.why_no_gpu` names the reason: fits only in `gpu_lowp` (set `slurm.lowp`), needs more GPUs than `limits.max_gpus`, too many agents, FP4 weights, or too big for the cluster.
+- **Agent cap.** `limits.max_agents` (default 4); `session.agents` above it is a profile error.
+- **FP4 needs Blackwell.** `fit.min_compute_cap` returns 10.0 for NVFP4 (ModelOpt `quant_algo`, compressed-tensors `format`); MXFP4, FP8, AWQ and GPTQ run on Ampere. `scan.slim` keeps `quant_algo` and `format`.
+- **Pull on SLURM can't skip the check.** `--force` and `--no-check` are refused for slurm profiles.
+- Gemma 4 has its own catalog entry (`gemma4` tool and reasoning parsers).
+- Unknown: whether the SWC A100s are 40 or 80 GB (the hpc profile says 40). If 80, gpt-oss-120b would fit on a non-preemptible card; the user can check with `nvidia-smi` in a short `a100` job.
+
+Added 2026-11-12 (sixth pass, up to 2 GPUs, at the user's request):
+- **Tensor parallel, 2 GPUs by default, 4 at most.** `limits.max_gpus = 2` (hard ceiling `config.HARD_MAX_GPUS = 4`, which a profile can't exceed; 4 is for a user who really needs it). The picker tries (GPU type, count) with count 1, 2, 4, limited by `max_gpus`, the type's `max_per_node` (all of a job's GPUs on one node) and `fit.tp_ok` (attention heads divide evenly), ordered by fewest GPUs, then tier, then VRAM. `fit.plan(gpus=, shards=)` sizes per GPU: weights/n, KV/`kv_shards` (KV heads are copied when there are fewer than GPUs), plus `NCCL_BYTES` (0.75 GiB) per GPU. vLLM gets `--tensor-parallel-size n`; sbatch asks for `gpu:<type>:n`, `slurm.cpus × n` CPUs and `max(slurm.mem_gb × n, weights + 16 GB)` memory, capped by `limits.max_cpus` (32) and `limits.max_mem_gb` (256). The watchdog sizes on the least free of its n GPUs and fails clearly if it sees fewer. An in-place switch keeps the job's GPU count, and resubmits if the new model needs a different count or can't split over it.
+- **Size cap.** `limits.max_weights_gb = 130` (hard ceiling 160) refuses bigger models on SLURM before any GPU choice: Kimi, GLM-5, DeepSeek, MiniMax, Qwen3-Coder-480B, BF16 Qwen3-Coder-Next.
+- **`max_per_node`** on each shipped hpc GPU type (from `sinfo`). Older hpc profiles without it get it from the shipped profile by gres (`config.shipped_gpu_types`); unknown types default to 1.
+- **Hybrid attention.** `fit.kv_bytes_per_token` reads `full_attention_interval` (Qwen3-Next / Qwen3-Coder-Next: one attention layer in 4) when there's no `layer_types`.
+- **Where the discussed models land** (estimates from the fit maths, not yet measured):
+
+  | Model | Defaults | `lowp = true` | `max_gpus = 4` |
+  |---|---|---|---|
+  | gpt-oss-20b | 1 A4500 / RTX 4000 Ada, 64k | same | same |
+  | Gemma-4-31B-it BF16 | 2× L40S, 64k | 1 H100, ~41k | 2× L40S |
+  | Gemma-4-31B-it FP8 | 1 L40S, ~47k | same | same |
+  | gpt-oss-120b | 2× L40S, 64k | 1 H100, 64k | 2× L40S |
+  | Qwen3-Coder-Next FP8 | refused (needs lowp or 4 GPUs) | 1 H200, 64k | 4× L40S |
+  | Qwen3-Coder-Next AWQ 4-bit | 2× L40S, 64k | 1 H100 | 2× L40S |
+- README "GPUs and fair use" has the recommended-model table; the tests cover each row above with config.json-like fixtures.
+
 Added 2026-11-11: README "Install" now spells out client side (code-on, harness, ssh) vs server side (`engine install` from the client; uv from PATH, `target.uv_module`, or download). `engine install` tries the `uv` module first (tests cover it with a fake `module`).
 
 Next, in order:
+0. Remind the user: check whether the SWC A100s are 40 or 80 GB (they run `srun -p a100 --gres=gpu:a100:1 -t 2 nvidia-smi --query-gpu=memory.total --format=csv` on `hpc-gw2` themselves), and update the hpc profile's a100 `vram_gb` if 80 (then gpt-oss-120b fits on one non-preemptible A100). Multi-GPU (up to 2, 4 at most) is built; its first real run is part of §9.1.
 1. The user runs `code-on setup`, then `code-on doctor hpc` (one login, 2 password prompts). This is the Phase 1 done check. Ask before any HPC command (rule 9).
 2. `code-on engine install hpc` was submitted 2026-11-12 and was pending on an unavailable `cpu` partition; check it finished (running `code-on engine install hpc` again is instant if so; it now also shows the job's queue reason and phases). Then a first `code-on hpc claude` with a small model (one GPU job, ≤ 30 min, §9). Check the engine's CUDA version (printed by the install check) against the compute nodes' driver.
 2b. `code-on pull hpc <small model>` (one CPU job). Not yet known: whether SWC compute nodes reach huggingface.co and flashinfer.ai (the install job needs PyPI too); if not, pull and the kernel step need to run on `hpc-gw2` instead. Ask before running.
 3. The user tries the TUI switching flows by hand (`/model`, `/switch`, opencode's model list).
 4. Remaining §8 discovery items, then Phase 5 items above.
+5. After a first small-model session works: the model performance and resource runs in §9.1, one model at a time, each with the user's go-ahead.
 
 ### Workstation facts
 
@@ -479,6 +506,40 @@ docs/compat-matrix.md
 | Login node | n/a | Light commands only, modest polling |
 
 Also: at most 2 parallel agents, and test runs limited to a few workers.
+
+### 9.1 Model performance and resource use (hpc)
+
+Goal: measure the recommended models (README "Recommended models") on the GPUs the picker gives them, check the fit maths against what vLLM really uses, then tune defaults so each session takes no more of the cluster than it needs.
+
+**Rules for these runs.** They exceed the §9 development budgets, so each model needs the user's explicit go-ahead first, like the Qwen3-4B exception in §10. Each one is an HPC command: ask first and explain (standing rule 9). One job at a time, walltime ≤ 1 h, `scancel` when done, and none left running. Check `sinfo -p gpu` first and prefer quiet hours. Download with `code-on pull hpc` beforehand (one CPU job per model).
+
+**Order** (cheapest first; stop and review after each):
+1. `openai/gpt-oss-20b`, 1 A4500: the baseline, and a check that MXFP4 runs on Ampere with code-on's env.
+2. Gemma-4-31B-it in FP8, 1 L40S: the `gemma4` parsers, tool calls and reasoning (known vLLM template issues, see README sources).
+3. `openai/gpt-oss-120b`, 2× L40S: the first tensor-parallel run (NCCL over PCIe, the watchdog's GPU count check, `--tensor-parallel-size 2`).
+4. Gemma-4-31B-it in BF16, 2× L40S: compare with run 2 for speed and quality.
+5. Qwen3-Coder-Next 4-bit AWQ, 2× L40S. FP8 on 1 H200 (`lowp`) only if the user wants the comparison and accepts preemption.
+
+**What to measure each run:**
+- **Queue and start:** time queued (and SLURM's reason), cold start and warm start, split by the watchdog's loading stages (weights, torch.compile, CUDA graphs).
+- **Memory:** vLLM's "model weights took X GiB" and "KV cache: N tokens" from the engine log, plus peak `nvidia-smi memory.used` per GPU. Compare these with `fit.plan`'s weights, overhead, `NCCL_BYTES` and context.
+- **Speed:** time to first token and decode tokens/s, at 1, 2 and 4 concurrent requests, with short (2k) and long (32k) prompts. Also prefix-cache hit rate and preemptions from vLLM's `/metrics`.
+- **Host use:** `sacct -j <job> --format=JobID,Elapsed,AllocTRES,MaxRSS,TotalCPU`, comparing CPU time and peak RAM with what was asked for (`slurm.cpus` and `mem_gb` per GPU).
+- **Idle share:** the fraction of the job's time with no requests during a real coding session. The watchdog already records last activity; add a per-minute busy/idle count to its state.
+- **Agent quality:** the §9 harness tasks (3 runs each, Claude Code and opencode), pass rate and tool-call errors.
+
+**Tooling to build first** (small, client side): `code-on bench [PROFILE] MODEL` (the Phase 5 item, narrowed). It starts or attaches a session, sends the fixed prompt set through the gateway at each concurrency, scrapes `/metrics`, and prints and saves one JSON row. The watchdog adds an optional `nvidia-smi` sample every 30 s to its log while a bench runs. Rows go to `docs/compat-matrix.md` (no machine details, rule 11; SWC GPU types are fine).
+
+**What the numbers decide:**
+- **fit maths:** correct `overhead_bytes` and `NCCL_BYTES` if the measured memory is off by more than about 1 GiB. A model that "fits" but fails to start is the costliest error.
+- **CPUs and memory per GPU:** lower `slurm.cpus` and `mem_gb` if sacct shows most of them unused, so other users get them.
+- **1 vs 2 GPUs:** if 2× L40S is much slower than 1 H100 for gpt-oss-120b, document the trade-off. Keep "fewest GPUs first" unless the user decides otherwise.
+- **Card choice among equals:** prefer GPU types with more cards (A4500 over the single RTX 4000 Ada) if queue waits show it. That would mean adding a count field to the gpu types.
+- **Context and agents:** if sessions rarely go past 32k, lower the default `max_context` so smaller allocations fit. Also check `--max-num-seqs` (agents × 2) against the preemption counts.
+- **FP8 KV cache** (`--kv-cache-dtype fp8`) on L40S and H100: about half the KV memory. Adopt it per family only if the agent pass rate holds.
+- **Idle timeout:** if multi-GPU jobs sit idle a lot, use a shorter idle timeout for them (e.g. 15 min when gpus > 1).
+- **Preemption on `gpu_lowp`:** what the user sees when a job is preempted (job state, gateway message), and whether it should resubmit.
+- Update the README's recommended-model table with measured numbers, and change defaults only with the user's agreement.
 
 ## 10. Needed from the user
 

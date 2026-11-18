@@ -41,14 +41,31 @@ In Claude Code, `ANTHROPIC_MODEL` and `ANTHROPIC_DEFAULT_MODEL` are the running 
 
 - Passwords belong to accounts, not profiles: `credentials.toml` has `[swc]` (bastion and `hpc-gw2`) and `[workstation]`; profiles pick them with `access.account` and `access.jump_account`. code-on must stop with a clear message rather than guess which password a prompt wants, and must never retry a rejected password.
 - `access.route` (`auto`/`jump`/`direct`) decides whether the gateway is used; `auto` only does a TCP connect, never a login.
-- Never ask the user to pick a GPU type: the picker chooses the lowest `tier` that fits the model and `session.agents`.
+- Never ask the user to pick a GPU type: the picker chooses the smallest allocation that fits the model and `session.agents` (fewest GPUs, then lowest `tier`, then VRAM).
 - On hpc, jobs are capped at 3 days (`limits.max_walltime`), and code-on frees the GPU when the last harness session ends (`session.stop_on_exit`) or after `idle_timeout_min`. Don't weaken these defaults without the user asking.
+
+## Cluster fair-use limits (SLURM)
+
+The user set these to keep one session from taking over the shared cluster. Don't loosen them unless they ask.
+
+- **GPUs.** A session uses up to `limits.max_gpus` (default 2) GPUs on one node with tensor parallel. A profile may raise it to 4 if the user really needs it; `config.HARD_MAX_GPUS = 4` can't be exceeded. Counts are 1, 2 or 4, within each GPU type's `max_per_node`, and only when `fit.tp_ok` says the model splits evenly.
+- **Model size.** `limits.max_weights_gb` (default 130, hard ceiling `HARD_MAX_WEIGHTS_GB = 160`) refuses bigger models on SLURM: Kimi, GLM-5, DeepSeek, MiniMax, Qwen3-Coder-480B and the like.
+- **Agents.** `session.agents` can't go above `limits.max_agents` (4).
+- **Formats.** FP4/NVFP4 checkpoints need Blackwell and are refused on the SWC GPUs (`fit.min_compute_cap`).
+- **Pull.** `code-on pull` on a SLURM profile always runs the fit check; `--force` and `--no-check` work only for local and ssh profiles.
+- **Explain refusals.** A "doesn't fit" message names the reason and the fix (`models.why_no_gpu`).
+- **Keep in step.** The README "GPUs and fair use" section, its recommended-model table and the tests in `tests/test_units.py` move together with these limits.
+- **Measuring models.** Performance and resource runs for the recommended models follow PLAN §9.1. Each is an HPC command and exceeds the development budgets, so ask first, every time.
 
 ## Following SLURM jobs
 
 Every SLURM job code-on submits is followed with `code_on/slurmjobs.py` (`follow` for CPU jobs like `code-on-install` and `code-on-pull`, `parse`/`explain` for session status). The user must always see what a job is waiting for and when it moves to the next phase: a line when the state or pending reason changes (SLURM's reason in plain words plus the raw reason and start estimate), the job's log lines as they appear, and on Ctrl-C how to check or cancel it (`squeue --me`, `scancel <job>`). Keep it to one `squeue` plus one `tail` per poll over the existing connection, never a new login. A new job type uses `follow` too, and new pending reasons go in `explain`. CPU jobs (install, pull) go to every partition in `slurm.cpu_partitions` (default `cpu,cpu_backfill`) that `sinfo` lists, so one unavailable partition doesn't block them; GPU jobs keep the picker's partition. README "Checking SLURM jobs" lists the commands for users; keep it in step.
 
 When the user asks about a stuck job, give them the commands to run themselves on `hpc-gw2` (`squeue --me`, `squeue -j <job> --start`, `sinfo -p <partition> -N -l`, `scancel <job>`). Running any of them yourself is an HPC command, so ask first. Job output the user pastes may show their username: don't repeat it, and don't copy it into the repo or memory.
+
+## Running tests
+
+Use the dev env: `UV_PROJECT_ENVIRONMENT=~/python_envs/code-on uv run pytest -q`. Plain `uv run` creates a `.venv` in the repo. `pyproject.toml` already deselects GPU tests (`-m 'not gpu'`). Don't add `-k "not gpu"`: it also drops every test with "gpu" in its name.
 
 ## Tests must not touch the real home
 

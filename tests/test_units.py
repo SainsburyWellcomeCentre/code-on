@@ -710,7 +710,7 @@ def test_more_agents_need_more_memory():
     assert w + 3 * three["context"] * kv + VLLM_OVERHEAD <= three["gpu_util"] * total  # room for all three
     assert not fit.plan(w, kv, 16 * 1024 ** 3, 16 * 1024 ** 3, mem_fraction=0.9, max_context=131072,
                         min_context=32768, agents=4)["fits"]
-    config.write_shipped_profile("hpc", {"session.agents": 8})  # 8 x 16k context: ~19 GB of KV cache
+    config.write_shipped_profile("hpc", {"session.agents": 4, "session.min_context": 32768})  # 4 x 32k: ~19 GB of KV
     p = config.load_profile("hpc")
     small = models.Model("Small", "/s", 4_000_000_000, {"num_hidden_layers": 36, "num_attention_heads": 32,
                                                         "num_key_value_heads": 8, "head_dim": 128})
@@ -973,3 +973,160 @@ def test_cpu_partitions_setting_is_checked():
     assert hpc["slurm"]["cpu_partitions"] == ["cpu", "cpu_backfill"] and not config.validate(hpc)
     hpc.data["slurm"]["cpu_partitions"] = "cpu,cpu_backfill"
     assert any("cpu_partitions" in e for e in config.validate(hpc))
+
+
+# ---------- what the cluster allows: one GPU, agent cap, weight formats ----------
+GPT_OSS_120B = {"num_hidden_layers": 36, "num_attention_heads": 64, "num_key_value_heads": 8, "head_dim": 64,
+                "layer_types": ["sliding_attention", "full_attention"] * 18, "max_position_embeddings": 131072,
+                "quantization_config": {"quant_method": "mxfp4"}}
+
+
+QWEN3_CODER_NEXT_FP8 = {"num_hidden_layers": 48, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+                        "full_attention_interval": 4, "max_position_embeddings": 262144,
+                        "quantization_config": {"quant_method": "fp8"}}
+
+
+def test_gpt_oss_120b_goes_on_two_l40s_or_one_h100_with_lowp():
+    from code_on import config, models
+    config.write_shipped_profile("hpc")
+    p = config.load_profile("hpc")
+    m = models.Model("openai/gpt-oss-120b", "/x", 65_000_000_000, GPT_OSS_120B)
+    f = models.fit_for(p, m, [])
+    assert f["fits"] and (f["gpu_type"], f["gpus"], f["partition"]) == ("l40s", 2, "gpu")
+    assert models.gpu_label(f) == "2× l40s" and f["context"] == 65536
+    p.data["slurm"]["lowp"] = True  # fewest GPUs first: one 80 GB card, not the scarcer h200
+    f = models.fit_for(p, m, [])
+    assert (f["gpu_type"], f["gpus"]) == ("h100", 1)
+
+
+def test_qwen3_coder_next_needs_lowp_or_four_gpus_and_says_so():
+    from code_on import config, models
+    config.write_shipped_profile("hpc")
+    p = config.load_profile("hpc")
+    m = models.Model("Qwen/Qwen3-Coder-Next-FP8", "/x", 82_000_000_000, QWEN3_CODER_NEXT_FP8)
+    f = models.fit_for(p, m, [])
+    assert not f["fits"] and "h200" in f["reason"] and "slurm.lowp = true" in f["reason"]
+    p.data["slurm"]["lowp"] = True
+    assert models.gpu_label(models.fit_for(p, m, [])) == "h200"
+    p.data["slurm"]["lowp"] = False
+    p.data["limits"]["max_gpus"] = 4
+    assert models.gpu_label(models.fit_for(p, m, [])) == "4× l40s"
+
+
+def test_hybrid_attention_counts_only_attention_layers():
+    from code_on import fit
+    assert fit.kv_bytes_per_token(QWEN3_CODER_NEXT_FP8) == 2 * 12 * 2 * 256 * 2
+
+
+def test_very_large_models_are_refused_on_slurm():
+    from code_on import config, models
+    config.write_shipped_profile("hpc", {"slurm.lowp": True, "limits.max_gpus": 4})
+    p = config.load_profile("hpc")
+    for name, size in [("moonshotai/Kimi-K2", 600_000_000_000), ("Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8", 480e9),
+                       ("Qwen/Qwen3-Coder-Next", 160e9)]:
+        f = models.fit_for(p, models.Model(name, "/x", int(size), GPT_OSS_120B), [])
+        assert not f["fits"] and "max_weights_gb" in f["reason"], name
+    for over, msg in [({"limits.max_gpus": 8}, "limits.max_gpus must be 1 to 4"),
+                      ({"limits.max_weights_gb": 400}, "at most 160")]:
+        config.write_shipped_profile("hpc", over)
+        with pytest.raises(config.ConfigError, match=msg):
+            config.load_profile("hpc")
+
+
+def test_two_gpus_only_when_one_isnt_enough_and_the_model_splits():
+    from code_on import config, fit, models
+    config.write_shipped_profile("hpc")
+    p = config.load_profile("hpc")
+    m = models.Model("Big", "/b", 24_000_000_000, {"num_hidden_layers": 40, "num_attention_heads": 32,
+                                                   "num_key_value_heads": 8, "head_dim": 128})
+    assert models.fit_for(p, m, [])["gpus"] == 1
+    odd = {"num_hidden_layers": 40, "num_attention_heads": 30, "num_key_value_heads": 6, "head_dim": 128}
+    assert fit.tp_ok(odd, 2) and not fit.tp_ok(odd, 4) and not fit.tp_ok({**odd, "num_attention_heads": 25}, 2)
+    assert fit.kv_shards(QWEN3_CODER_NEXT_FP8, 4) == 2  # two KV heads: copied on the other two GPUs
+    one = fit.plan(60_000_000_000, 100_000, 48 * 10**9, 48 * 10**9, mem_fraction=0.92, max_context=65536,
+                   min_context=16384)
+    two = fit.plan(60_000_000_000, 100_000, 48 * 10**9, 48 * 10**9, mem_fraction=0.92, max_context=65536,
+                   min_context=16384, gpus=2, shards=2)
+    assert not one["fits"] and two["fits"] and "per GPU" not in one["reason"]
+
+
+def test_multi_gpu_job_asks_for_all_its_gpus_cpus_and_memory():
+    from code_on import config, engines, models
+    from code_on.targets.slurm import render_sbatch
+    config.write_shipped_profile("hpc")
+    p = config.load_profile("hpc")
+    s = render_sbatch(p, "abc", "/r", "/r/spec.json", {"partition": "gpu", "gpu_type": "l40s", "gpus": 2,
+                                                       "weights_bytes": 65_000_000_000})
+    assert "--gres=gpu:l40s:2" in s and "--cpus-per-task=16" in s and "--mem=128G" in s
+    s = render_sbatch(p, "abc", "/r", "/r/spec.json", {"partition": "gpu", "gpu_type": "l40s", "gpus": 4})
+    assert "--gres=gpu:l40s:2" in s  # never above limits.max_gpus
+    m = models.Model("openai/gpt-oss-120b", "/x", 65_000_000_000, GPT_OSS_120B)
+    argv = engines.spec(p, m, 2)["argv"]
+    assert argv[argv.index("--tensor-parallel-size") + 1] == "2"
+    assert "--tensor-parallel-size" not in engines.spec(p, m)["argv"]
+
+
+def test_older_hpc_profiles_get_max_per_node_from_the_shipped_one():
+    from code_on import config
+    config.write_shipped_profile("hpc")
+    p = config.load_profile("hpc")
+    for g in p.data["slurm"]["gpu_types"]:
+        g.pop("max_per_node", None)
+    by = {g["gres"]: g["max_per_node"] for g in p.gpu_types()}
+    assert by["l40s"] == 8 and by["nvidia_rtx_4000_ada_generation"] == 1
+    p.data["slurm"]["gpu_types"].append({"gres": "new_card", "vram_gb": 24, "partitions": ["gpu"]})
+    assert p.gpu_types()[-1]["max_per_node"] == 1
+
+
+def test_watchdog_sizes_on_the_least_free_of_its_gpus(monkeypatch):
+    from code_on.remote import watchdog
+    out = "49140, 40000, 8.9\n49140, 30000, 8.9\n"
+    monkeypatch.setattr(watchdog.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": out})())
+    g = watchdog.gpu_info(2)
+    assert g["free"] == 30000 * 1024 * 1024 and g["count"] == 2
+    assert watchdog.gpu_info(4) is None  # fewer GPUs than the job asked for
+
+
+def test_fp4_weights_need_blackwell():
+    from code_on import config, fit, models
+    nv = {**GPT_OSS_120B, "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}}
+    ct = {**GPT_OSS_120B, "quantization_config": {"quant_method": "compressed-tensors", "format": "nvfp4-pack-quantized"}}
+    assert fit.min_compute_cap(nv) == fit.min_compute_cap(ct) == 10.0
+    assert fit.min_compute_cap(GPT_OSS_120B) == 0 and fit.min_compute_cap({}) == 0
+    config.write_shipped_profile("hpc", {"slurm.lowp": True})
+    p = config.load_profile("hpc")
+    small = models.Model("nvidia/Small-NVFP4", "/x", 4_000_000_000, nv)
+    f = models.fit_for(p, small, [])
+    assert not f["fits"] and "Blackwell" in f["reason"]
+    gpu = [{"total": 48 * 1024 ** 3, "free": 48 * 1024 ** 3, "compute_cap": "8.9"}]
+    config.write_shipped_profile("workstation")
+    w = config.load_profile("workstation")
+    w.data["engine"].pop("fixed_context", None)
+    assert "Blackwell" in models.fit_for(w, small, gpu)["reason"]
+
+
+def test_scan_keeps_what_tells_fp4_apart():
+    from code_on.remote.scan import slim
+    q = slim({"quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4", "big": [1] * 9}})
+    assert q["quantization_config"] == {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+
+
+def test_agents_are_capped():
+    from code_on import config
+    config.write_shipped_profile("hpc", {"session.agents": 5})
+    with pytest.raises(config.ConfigError, match="limits.max_agents"):
+        config.load_profile("hpc")
+    config.write_shipped_profile("hpc", {"session.agents": 4})
+    assert config.load_profile("hpc")["limits"]["max_agents"] == 4
+
+
+def test_too_many_agents_is_named_as_the_reason():
+    from code_on import config, models
+    config.write_shipped_profile("hpc", {"session.agents": 4, "session.min_context": 131072,
+                                         "session.max_context": 131072, "slurm.lowp": True})
+    p = config.load_profile("hpc")
+    # One wide KV head (~295 KB per token, copied on every GPU): one agent fits on 2× h200, four never do
+    dense = {**GPT_OSS_120B, "layer_types": ["full_attention"] * 36, "num_key_value_heads": 1, "head_dim": 2048}
+    m = models.Model("org/Dense-100GB", "/x", 100_000_000_000, dense)
+    f = models.fit_for(p, m, [])
+    assert not f["fits"] and "session.agents" in f["reason"]

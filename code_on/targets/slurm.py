@@ -9,11 +9,14 @@ from . import REMOTE, Target, TargetError
 
 
 def render_sbatch(profile, session: str, run_dir: str, spec_path: str, gpu: dict) -> str:
-    sl = profile["slurm"]
+    sl, lim = profile["slurm"], profile["limits"]
     extra = "\n".join(f"#SBATCH {x}" for x in sl["extra_sbatch"])
+    n = min(int(gpu.get("gpus") or 1), lim["max_gpus"])
+    # CPUs and memory scale with the GPUs; memory also covers loading the weights (plus 16 GB).
+    mem = max(sl["mem_gb"] * n, int(gpu.get("weights_bytes", 0) / 1e9) + 16)
     return (REMOTE / "sbatch.tmpl").read_text().format(
-        session=session, partition=gpu["partition"], gres=gpu["gpu_type"], gpus=1,
-        cpus=min(sl["cpus"], profile["limits"]["max_cpus"]), mem_gb=min(sl["mem_gb"], profile["limits"]["max_mem_gb"]),
+        session=session, partition=gpu["partition"], gres=gpu["gpu_type"], gpus=n,
+        cpus=min(sl["cpus"] * n, lim["max_cpus"]), mem_gb=min(mem, lim["max_mem_gb"]),
         walltime=sl["walltime"], sessions=f"{run_dir}/sessions", run_dir=shlex.quote(run_dir),
         python=profile["target"]["python"], spec=shlex.quote(spec_path), extra=extra)
 
@@ -35,7 +38,7 @@ class Slurm(Target):
         job = r.stdout.strip().split(";")[0]
         if not job.isdigit():
             raise TargetError(f"unexpected sbatch output: {r.stdout.strip()!r}")
-        return {"job": job, "partition": gpu["partition"], "gpu_type": gpu["gpu_type"]}
+        return {"job": job, "partition": gpu["partition"], "gpu_type": gpu["gpu_type"], "gpus": int(gpu.get("gpus") or 1)}
 
     def status(self, session: str, info: dict) -> dict:
         job = info.get("job")

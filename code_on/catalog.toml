@@ -34,6 +34,11 @@ tool_parser = "mistral"
 reasoning_parser = ""
 
 [[family]]
+match = "gemma-?4"
+tool_parser = "gemma4"
+reasoning_parser = "gemma4"
+
+[[family]]
 match = "gemma"
 tool_parser = "pythonic"
 reasoning_parser = ""

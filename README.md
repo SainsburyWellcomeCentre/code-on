@@ -85,7 +85,7 @@ code-on pull hpc Qwen/Qwen3-4B                  # on hpc: one short CPU job
 
 Give a Hugging Face model id (`org/name`, or its huggingface.co URL). Then:
 
-1. **Check, before downloading anything.** From your machine, code-on asks the Hub for the repo's file list and `config.json`. It refuses a repo without safetensors weights (vLLM's format; GGUF isn't served), and a model that can't fit the profile's GPU, or any of its GPU types on hpc, with at least `min_context`. `--force` downloads it anyway, and `--no-check` skips the Hub lookup.
+1. **Check, before downloading anything.** From your machine, code-on asks the Hub for the repo's file list and `config.json`. It refuses a repo without safetensors weights (vLLM's format; GGUF isn't served), and a model that can't fit the profile's GPU, or the GPUs hpc allows (see "GPUs and fair use"), with at least `min_context`. It also refuses FP4 (NVFP4) checkpoints on GPUs older than Blackwell, which can't run them. On local and ssh profiles `--force` downloads it anyway and `--no-check` skips the Hub lookup; on SLURM profiles neither is allowed, so the shared cluster only gets models that run on one of its GPUs.
 2. **Pick the place.** The model goes in the profile's first model folder (`paths.model_dir`). If that folder is a Hugging Face cache (it has `hub/` or `models--*` inside), the model goes in the cache. Otherwise it goes in `<model_dir>/<org>/<name>`. Either way the scan finds it under its repo name. code-on also checks the free space there.
 3. **Download on the target**, with the `hf` command from the engine env (so run `engine install` first), fetching only what vLLM needs. Duplicate `.bin`, `.pth`, GGUF and ONNX copies stay on the Hub. The download runs in the background (`nohup` on this machine or an SSH host, a `code-on-pull` CPU job of up to 4 hours on SLURM), so a dropped connection doesn't stop it. code-on shows progress. Ctrl-C stops following, not the download, and running the same `pull` again picks up where it left off.
 
@@ -93,9 +93,9 @@ Give a Hugging Face model id (`org/name`, or its huggingface.co URL). Then:
 
 **During a session**, you can pull from inside Claude Code with its shell prefix: `! code-on pull workstation Qwen/Qwen3-4B -y` (`-y` because there's no prompt to answer there). When it's done, `/switch qwen3-4b` or `code-on switch qwen3-4b` starts it. The `/model` list is fixed when the session starts, so a model pulled during the session appears there from the next session on. You can still type `/model qwen3-4b` to switch to it.
 
-**Finding model ids.** The id is the `org/name` part of the model's page, e.g. `https://huggingface.co/Qwen/Qwen3-4B` is `Qwen/Qwen3-4B`. Browse https://huggingface.co/models with the "Text Generation" task and the "Safetensors" library filters. Instruct or chat models suit coding agents; skip `-Base` and `GGUF` repos. Families with tuned tool-calling settings are Qwen3, Qwen3-Coder, Qwen2.5, gpt-oss, Llama 3, Mistral/Devstral and Gemma (`code_on/catalog.toml`); others run with a generic fallback. `--dry-run` tells you whether a model fits before anything downloads.
+**Finding model ids.** The id is the `org/name` part of the model's page, e.g. `https://huggingface.co/Qwen/Qwen3-4B` is `Qwen/Qwen3-4B`. Browse https://huggingface.co/models with the "Text Generation" task and the "Safetensors" library filters. Instruct or chat models suit coding agents; skip `-Base` and `GGUF` repos. Families with tuned tool-calling settings are Qwen3, Qwen3-Coder, Qwen2.5, gpt-oss, Llama 3, Mistral/Devstral, Gemma and Gemma 4 (`code_on/catalog.toml`); others run with a generic fallback. `--dry-run` tells you whether a model fits before anything downloads. For hpc, "Recommended models" under "GPUs and fair use" lists tested sizes.
 
-Gated models (Llama, some Gemma) need your Hugging Face login on the target: accept the model's terms on huggingface.co, then run `hf auth login` on the target once. For the check from your machine, set `HF_TOKEN`, or pass `--no-check`. Downloaded models are yours: `code-on uninstall` never removes them.
+Gated models (Llama, some Gemma) need your Hugging Face login on the target: accept the model's terms on huggingface.co, then run `hf auth login` on the target once. For the check from your machine, set `HF_TOKEN` (or pass `--no-check`, local and ssh profiles only). Downloaded models are yours: `code-on uninstall` never removes them.
 
 ## First run, and checking it works
 
@@ -183,13 +183,16 @@ uv_module = "uv"               # `module load` name for uv; empty = PATH or down
 [session]
 idle_timeout_min = 30
 stop_on_exit = true            # free the GPU when your last session ends
-agents = 1                     # agents working at once; more needs a bigger GPU
+agents = 1                     # agents working at once (at most limits.max_agents, 4); more needs a bigger GPU
 max_context = 65536
 
 [slurm]
 walltime = "3-00:00:00"
 
 [limits]
+max_gpus = 2                   # GPUs per session (tensor parallel); 4 at most, only if you really need it
+max_weights_gb = 130           # bigger models are refused on the cluster (160 at most)
+max_agents = 4
 max_gpu_mem_fraction = 0.92
 max_walltime = "3-00:00:00"    # fair-use cap; raise only if you must
 ```
@@ -214,7 +217,31 @@ route = "auto"                       # auto | jump | direct
 
 ## GPUs and fair use (hpc)
 
-**Which GPU.** You never name a GPU. When a session starts, code-on works out what the chosen model needs: its weights, plus a full context window for each agent working at once (`session.agents`, default 1). Then it requests the least capable GPU type that fits. Each GPU type in the profile has a `tier`: 1 for workstation-class cards (A4500, RTX 4000 Ada), 2 for L40S, 3 for A100, and 4 for H100 and H200. code-on takes the lowest tier that fits, then the smallest memory, so A100s and H100s are requested only when a model needs them. `code-on models hpc` shows the choice for each model.
+**Which GPU.** You never name a GPU. When a session starts, code-on works out what the chosen model needs: its weights, plus a full context window for each agent working at once (`session.agents`, default 1). Then it requests the smallest allocation that fits: the fewest GPUs (1, then 2, then 4), then the lowest `tier` (1 for workstation-class cards like A4500 and RTX 4000 Ada, 2 for L40S, 3 for A100, 4 for H100 and H200), then the smallest memory. So one GPU is used whenever one is enough, and A100s and H100s only when a model needs them. `code-on models hpc` shows the choice for each model, e.g. `64k 2× l40s`.
+
+**Several GPUs.** A model too big for one card is split over 2 GPUs on one node with vLLM's tensor parallel (`--tensor-parallel-size`), when its attention heads divide evenly. The job then asks for twice the CPUs and memory (`slurm.cpus` and `slurm.mem_gb` are per GPU, and memory is at least the model's size plus 16 GB). `limits.max_gpus` is 2 by default. You can raise it to 4 if you really need a model that only fits on four GPUs. code-on never asks for more than 4 GPUs.
+
+**What's refused.** These limits keep one person's session from taking over the shared cluster:
+
+- models over `limits.max_weights_gb` (130 GB; it can't go above 160);
+- anything that needs more than `limits.max_gpus` GPUs;
+- more than `limits.max_agents` (4) agents, since each agent reserves a full context;
+- FP4 (NVFP4) checkpoints, which need Blackwell GPUs, and SWC has none.
+
+H100 and H200 cards are only in the preemptible `gpu_lowp` partition. Set `slurm.lowp = true` to allow them, but the job can be stopped when higher-priority work arrives. When a model doesn't fit, the message says why and what would change that.
+
+**Recommended models.** Check any of them first with `code-on pull hpc <id> --dry-run`, which shows the GPUs it would get.
+
+| Use | Model (Hub id) | Weights | Runs on (defaults) | With `lowp = true` |
+|---|---|---|---|---|
+| Light, fast | `openai/gpt-oss-20b` | ~14 GB (MXFP4) | 1 A4500 / RTX 4000 Ada | same |
+| Light, multimodal | `google/gemma-4-31B-it` | ~62 GB (BF16) | 2× L40S | 1 H100 |
+| Light, 1 card | an FP8 or AWQ build of Gemma-4-31B-it | ~20–33 GB | 1 L40S | same |
+| Advanced | `openai/gpt-oss-120b` | ~65 GB (MXFP4) | 2× L40S | 1 H100 |
+| Advanced coding | `Qwen/Qwen3-Coder-Next-FP8` | ~82 GB (FP8) | needs `lowp`, or `max_gpus = 4` (4× L40S) | 1 H200 |
+| Advanced coding | a 4-bit AWQ build of Qwen3-Coder-Next | ~46 GB | 2× L40S | 1 H100 |
+
+The BF16 `Qwen/Qwen3-Coder-Next` (~160 GB) is over the size limit. Use the FP8 build instead. Kimi, GLM-5, DeepSeek V3/V4, MiniMax and Qwen3-Coder-480B are refused: they need most or all of a node. Tool-calling settings for these families are in `code_on/catalog.toml` (gpt-oss: `openai`; Gemma 4: `gemma4`; Qwen3-Coder: `qwen3_coder`).
 
 **Freeing the GPU.** code-on releases the job in three ways:
 
